@@ -19,19 +19,11 @@ struct Trade {
     int size;   // Shares.
     bool buy;   // Aggressor side.
     bool neutral = false; // Unclassified prints must not become sells.
+    bool operator==(const Trade&) const = default;
 };
 
-// Optional evidence from a separately reconstructed ITCH execution ledger.
-// Prices for the quotes and the signed rounding remainder use $0.0001 units.
-struct PrintInfo {
-    int offsetNs = 0;
-    int subcent = 0;
-    std::int64_t bid = 0, ask = 0;
-    char type = 0;
-    std::uint64_t sequence = 0, match = 0;
-};
-
-enum class EventSource { None, Nasdaq, Futu };
+// DDREC reserves 0 for snapshots and 2 for Futu events.
+enum class EventSource { None = 0, Futu = 2 };
 
 struct BookEvent {
     int offsetNs = 0;
@@ -40,11 +32,13 @@ struct BookEvent {
     int tradeIndex = -1, changeEnd = 0;
     char kind = 0;
     std::int64_t sourceMs = 0; // Optional vendor timestamp in Unix milliseconds.
+    bool operator==(const BookEvent&) const = default;
 };
 
 struct DepthChange {
     int price = 0, before = 0, after = 0;
     bool buy = false;
+    bool operator==(const DepthChange&) const = default;
 };
 
 // A 100 ms interval. Quantities are the closing book, trades span the interval.
@@ -55,7 +49,6 @@ struct Column {
     std::array<float, levels> bids{}; // From best bid downwards.
     std::array<float, levels> asks{}; // From best ask upwards.
     std::vector<Trade> trades;
-    std::vector<PrintInfo> prints; // Empty or aligned one-to-one with trades.
     EventSource eventSource = EventSource::None;
     static constexpr int durationNs = 100000000;
     int throughNs = durationNs; // Exclusive playback head within this interval.
@@ -63,7 +56,7 @@ struct Column {
     std::vector<BookEvent> events;
     std::vector<DepthChange> changes;
     static constexpr int max_events = 32768, max_changes = 262144;
-    [[nodiscard]] bool detailed() const noexcept { return eventSource != EventSource::None; }
+    [[nodiscard]] bool detailed() const noexcept { return eventSource == EventSource::Futu; }
     [[nodiscard]] Column prefix(std::size_t count, int until) const;
     [[nodiscard]] const Column& atEdge(double fraction, Column& scratch) const {
         if (!detailed() || fraction >= 1) return *this;
@@ -149,7 +142,6 @@ public:
         Seq frame;
         int offsetNs, index;
         Trade trade;
-        int subcent;
         bool detailed;
     };
     struct Quote {
@@ -254,11 +246,9 @@ private:
     static void framePrints(const Column& c, Seq i, Visit visit) {
         std::size_t event = 0;
         for (int j = 0; j < static_cast<int>(c.trades.size()); ++j) {
-            const auto* info = c.prints.empty() ? nullptr : &c.prints[j];
             while (event < c.events.size() && c.events[event].tradeIndex != j) ++event;
-            const int ns = event < c.events.size() ? c.events[event].offsetNs :
-                           info ? info->offsetNs : Column::durationNs / 2;
-            visit(Print{i, ns, j, c.trades[j], info ? info->subcent : 0, c.detailed()});
+            const int ns = event < c.events.size() ? c.events[event].offsetNs : Column::durationNs / 2;
+            visit(Print{i, ns, j, c.trades[j], c.detailed()});
         }
     }
     std::size_t maxColumns_ = capacity;

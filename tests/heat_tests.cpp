@@ -82,6 +82,64 @@ void liveHistory(ID2D1RenderTarget* target, IDWriteFactory* write, IWICBitmap* p
     check(!app.follow && wall(early, 1) && !wall(early, 2), "Early book lost after dragging back");
 }
 
+void closingBooks(ID2D1RenderTarget* target, IDWriteFactory* write, IWICBitmap* pixels, bool detailed) {
+    bm::Chart chart;
+    bm::Market market;
+    bm::View v;
+    v.showQuotes = v.showTrades = v.showVolume = false;
+    v.center = 10000;
+    v.row = 16;
+    v.step = 40;
+    v.right = 1;
+    const auto size = target->GetSize();
+    const auto bounds = D2D1::RectF(0,0,size.width,size.height);
+    const auto p = bm::Chart::plot(bounds,v);
+    bm::Column c;
+    c.openBid = c.bid = 10000;
+    c.bids[0] = 1;
+    if (detailed) c.eventSource = bm::EventSource::Futu;
+    c.timestamp_ms = 400;
+    market.append(c);
+    c.timestamp_ms = 500;
+    c.bids[0] = 4400;
+    if (detailed) {
+        c.events = {{50'000'000,0,c.bid,0,-1,1,'L',0}};
+        c.changes = {{c.bid,1,4400,true}};
+    }
+    market.append(c);
+    market.set_heat_scale(4400);
+    const auto draw = [&](int ms) {
+        v.heatIntervalMs = ms;
+        target->BeginDraw();
+        chart.draw(target,write,bounds,market,v);
+        check(SUCCEEDED(target->EndDraw()),"Draw sampled heat");
+    };
+    const auto wall = [&](int dx) {
+        return (readPixel(pixels,int(p.right)-dx,int((p.top+p.bottom)*.5f)+3) >> 16) > 180;
+    };
+    draw(500);
+    check(!wall(70) && wall(30), "500 ms samples must align to the wall clock");
+    draw(1000);
+    check(wall(70) && wall(30), "One-second sample missed the last known book");
+    if (detailed) {
+        v.right = .4;
+        draw(1000);
+        check(!wall(35), "Bucket revealed an event beyond the paused right edge");
+    }
+    v.right = 1;
+    draw(0);
+    check(!wall(70) && wall(10) && wall(30) == !detailed, "Sampling changed source events");
+    bm::Column gap;
+    gap.gap_center = c.bid;
+    gap.eventSource = c.eventSource;
+    market.append(gap);
+    c.timestamp_ms = 700;
+    market.append(c);
+    v.right = 3;
+    draw(1000);
+    check(!wall(70) && wall(10), "A later book filled a missing interval");
+}
+
 void run(bool events) {
     constexpr UINT w = 720, h = 280;
     ComPtr<ID2D1Factory> d2d;
@@ -105,9 +163,9 @@ void run(bool events) {
     col.bid = 10003;
     col.bids = {1, 17, 43, 100, 2000, 4400, 99, 0};
     if (events) {
-        col.eventSource = bm::EventSource::Nasdaq;
+        col.eventSource = bm::EventSource::Futu;
         col.openBid = 10002;
-        col.events = {{50000000, 1, col.bid, 0, -1, 1, 'A', 0}};
+        col.events = {{50000000, 0, col.bid, 0, -1, 1, 'L', 0}};
         col.changes = {{col.bid, 0, 1, true}};
     }
     bm::Market market;
@@ -138,6 +196,16 @@ void run(bool events) {
     const auto empty = pixel(7), one = pixel(0), wall = pixel(5);
     check(one != empty && pixel(1) != empty && pixel(3) != empty, "1, 17 or 100 shares disappeared");
     check(pixel(0, 30) == (events ? empty : one), "Wrong intraframe heat timing");
+    if (events) {
+        v.heatIntervalMs = 100;
+        draw(4400);
+        check(pixel(0,30) == one, "100 ms view missed a mid-frame order");
+        for (int ms : {50, 25, 10, 5, 1, 0}) {
+            v.heatIntervalMs = ms;
+            draw(4400);
+            check(pixel(0,30) == empty && pixel(0) == one, "Heat bucket crossed an exact boundary");
+        }
+    }
     check(pixel(4) != empty && pixel(4) != pixel(3) && pixel(4) != wall &&
           (wall >> 16) > 180 && (wall & 255) < 128, "2000 and 4400 share walls lost contrast");
     draw(4400, 100.f / 4400.f);
@@ -148,6 +216,27 @@ void run(bool events) {
     check(pixel(2) != empty && pixel(5) != wall, "43 shares disappeared or scale change ignored");
     draw(4400);
     check(pixel(5) == wall, "Stale scale in heat cache");
+    // Hover over the first price of the last frame, then over the empty
+    // time range. Neither the header nor the ladder alone draws this marker.
+    v.crosshair = true;
+    v.mouseX = plot.right - 10;
+    v.mouseY = (plot.top + plot.bottom) * .5f - 3.f * static_cast<float>(v.row);
+    const auto hasHistory = [&] {
+        target->BeginDraw();
+        chart.draw(target.Get(), write.Get(), bounds, market, v);
+        check(SUCCEEDED(target->EndDraw()), "Draw depth overlay");
+        const int y = static_cast<int>(v.mouseY) + 23;
+        for (int x = 1; x < static_cast<int>(plot.right); ++x)
+            if (readPixel(pixels.Get(), x, y) == 0x74caff) return true;
+        return false;
+    };
+    check(hasHistory(), "Missing depth tooltip for a populated price");
+    v.showHeat = false;
+    check(!hasHistory(), "Depth tooltip visible with heat disabled");
+    v.showHeat = true;
+    v.mouseX = plot.right - 60;
+    check(!hasHistory(), "Depth tooltip visible before the first frame");
+    closingBooks(target.Get(),write.Get(),pixels.Get(),events);
     if (events) liveHistory(target.Get(), write.Get(), pixels.Get());
 }
 } // namespace

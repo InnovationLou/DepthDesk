@@ -20,8 +20,57 @@ using Clock = std::chrono::steady_clock;
 constexpr wchar_t windowClass[] = L"DepthDesk.Main";
 constexpr wchar_t title[] = L"DepthDesk";
 constexpr UINT_PTR timerId = 1;
+constexpr UINT frameReady = WM_APP + 17;
 enum class Pending { None, CloseTab, Disconnect, Exit, AcknowledgeExit };
 namespace fs = std::filesystem;
+
+// SetTimer clamps sub-10ms periods. Arm one high-resolution wait at a time,
+// so a busy UI never queues an unbounded backlog of stale refresh requests.
+class FrameClock {
+    HANDLE timer_ = nullptr;
+    PTP_WAIT wait_ = nullptr;
+    Clock::time_point deadline_{};
+    static void CALLBACK ready(PTP_CALLBACK_INSTANCE, void* context, PTP_WAIT, TP_WAIT_RESULT) {
+        PostMessage(static_cast<HWND>(context), frameReady, 0, 0);
+    }
+public:
+    FrameClock() = default;
+    FrameClock(const FrameClock&) = delete;
+    FrameClock& operator=(const FrameClock&) = delete;
+    void stop() {
+        if (wait_) {
+            SetThreadpoolWait(wait_, nullptr, nullptr);
+            WaitForThreadpoolWaitCallbacks(wait_, TRUE);
+            CloseThreadpoolWait(wait_);
+            wait_ = nullptr;
+        }
+        if (timer_) { CloseHandle(timer_); timer_ = nullptr; }
+    }
+    ~FrameClock() { stop(); }
+    bool schedule(HWND window, int fps, bool reset = false) {
+        if (reset && !timer_) {
+            KillTimer(window, timerId);
+            timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                            TIMER_MODIFY_STATE | SYNCHRONIZE);
+            if (timer_) wait_ = CreateThreadpoolWait(ready, window, nullptr);
+        }
+        if (wait_) {
+            const auto now = Clock::now();
+            const auto period = std::chrono::nanoseconds(1'000'000'000 / fps);
+            if (reset || deadline_ + period <= now) deadline_ = now;
+            deadline_ += period;
+            LARGE_INTEGER due{};
+            due.QuadPart = -std::max<LONGLONG>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                deadline_ - now).count() / 100);
+            if (SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
+                SetThreadpoolWait(wait_, timer_, nullptr);
+                return true;
+            }
+        }
+        stop();
+        return SetTimer(window, timerId, (1000 + fps / 2) / fps, nullptr) != 0;
+    }
+};
 
 struct App {
     Tabs tabs;
@@ -38,6 +87,7 @@ struct App {
     ComPtr<ID2D1HwndRenderTarget> screen;
     Chart chart;
     Toolbar toolbar;
+    FrameClock frames;
     float dpi = 96;
     Clock::time_point previous = Clock::now();
     bool tracking = false;
@@ -129,7 +179,7 @@ struct App {
 
     void panel(DialogKind kind, std::wstring message = {}) {
         auto& app = tabs.active();
-        app.priceMenuOpen = false;
+        app.timingMenuOpen = app.priceMenuOpen = false;
         app.move(-1, -1);
         std::vector<std::wstring> subscribed;
         if (kind == DialogKind::Search) {
@@ -145,7 +195,7 @@ struct App {
     // previously active session to a background task that flushes its recording.
     void changedTab() {
         auto& app = tabs.active();
-        app.priceMenuOpen = false;
+        app.timingMenuOpen = app.priceMenuOpen = false;
         app.drag = Drag::None;
         app.move(-1, -1);
         app.resetChart = true;
@@ -284,10 +334,33 @@ struct App {
             if (options.persist) writeFolderPreferences(folders, foldersFile);
             break;
         case OpenFileAction: panel(DialogKind::Replay); break;
+        case Timing:
+            if (app.hasData()) {
+                app.leaveHover();
+                app.priceMenuOpen = app.view.crosshair = false;
+                app.timingMenuOpen = !app.timingMenuOpen;
+                app.timingMenuSelection = TimingMenu::selected(app,toolbar.fps,false);
+            }
+            break;
         case OneStep: app.singleStep(); break;
         case Speed: panel(DialogKind::Speed); break;
         case Pause: app.playPause(); break;
         default: app.action(id); break;
+        }
+    }
+
+    void chooseTiming(HWND window, int item) {
+        auto& app = tabs.active();
+        if (item >= 0 && !TimingMenu::enabled(app,item)) return;
+        app.timingMenuOpen = false;
+        if (item < 0) return;
+        if (item < TimingMenu::split) {
+            app.view.heatIntervalMs = TimingMenu::intervals[item];
+            app.view.showHeat = true;
+        } else {
+            toolbar.fps = TimingMenu::rates[item - TimingMenu::split];
+            if (!frames.schedule(window, toolbar.fps, true))
+                throw std::runtime_error("无法重新设置刷新定时器");
         }
     }
 
@@ -317,7 +390,9 @@ struct App {
         auto& app = tabs.active();
         const auto& v = app.view;
         auto id = IDC_ARROW;
-        if (app.priceMenuOpen && PriceMenu::hit(app.layout, v.mouseX, v.mouseY) >= 0) id = IDC_HAND;
+        if (app.timingMenuOpen) {
+            if (TimingMenu::enabled(app,TimingMenu::hit(app.layout,v.mouseX,v.mouseY))) id = IDC_HAND;
+        } else if (app.priceMenuOpen && PriceMenu::hit(app.layout, v.mouseX, v.mouseY) >= 0) id = IDC_HAND;
         else if (app.drag == Drag::Scale || app.drag == Drag::PricePan ||
                  (app.drag == Drag::None && app.layout.onAxis(v.mouseX, v.mouseY)))
             id = IDC_SIZENS;
@@ -333,6 +408,11 @@ struct App {
     }
 
     LRESULT message(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == frameReady) {
+            frames.schedule(window, toolbar.fps);
+            msg = WM_TIMER;
+            wp = timerId;
+        }
         if (dialogReady) {
             const auto handled = dialogs.handle(window, msg, wp, lp, dpi);
             if (handled || msg == WM_TIMER) processResult(window);
@@ -350,7 +430,7 @@ struct App {
             DwmSetWindowAttribute(window, DWMWA_CAPTION_COLOR, &chrome, sizeof(chrome));
             DwmSetWindowAttribute(window, DWMWA_TEXT_COLOR, &foreground, sizeof(foreground));
             previous = Clock::now();
-            return SetTimer(window, timerId, Market::interval_ms / 2, nullptr) ? 0 : -1;
+            return frames.schedule(window, toolbar.fps, true) ? 0 : -1;
         }
         case WM_GETMINMAXINFO: {
             auto info = reinterpret_cast<MINMAXINFO*>(lp);
@@ -401,11 +481,17 @@ struct App {
             if (wp == timerId) tick(window);
             return 0;
         case WM_KILLFOCUS:
-            app.priceMenuOpen = false;
+            app.timingMenuOpen = app.priceMenuOpen = false;
             break;
         case WM_RBUTTONDOWN: {
             const auto p = mouse(lp);
             if (app.drag != Drag::None) break;
+            if (app.layout.hit(p.x,p.y) == Heat || app.layout.onPlot(p.x,p.y) ||
+                app.layout.onTime(p.x,p.y)) {
+                command(Timing);
+                break;
+            }
+            app.timingMenuOpen = false;
             if (app.layout.hit(p.x,p.y) == Trades && app.hasData()) {
                 app.priceMenuOpen = false;
                 app.togglePrints();
@@ -418,6 +504,10 @@ struct App {
         }
         case WM_LBUTTONDOWN: {
             const auto p = mouse(lp);
+            if (app.timingMenuOpen) {
+                chooseTiming(window,TimingMenu::hit(app.layout,p.x,p.y));
+                break;
+            }
             if (app.priceMenuOpen) {
                 const int item = PriceMenu::hit(app.layout, p.x, p.y);
                 app.priceMenuOpen = false;
@@ -439,6 +529,7 @@ struct App {
             break;
         }
         case WM_LBUTTONDBLCLK: {
+            if (app.timingMenuOpen) break;
             const auto p = mouse(lp);
             if (app.layout.onAxis(p.x, p.y)) app.selectAxis(AxisMode::Fit);
             else if (app.layout.onTime(p.x, p.y)) app.showLiveHistory();
@@ -480,6 +571,7 @@ struct App {
             const auto p = mouse(lp);
             if (p.x == app.view.mouseX && p.y == app.view.mouseY) return 0;
             if (app.priceMenuOpen) app.priceMenuSelection = PriceMenu::hit(app.layout, p.x, p.y);
+            if (app.timingMenuOpen) app.timingMenuSelection = TimingMenu::hit(app.layout,p.x,p.y);
             if (app.drag == Drag::Seek) scrub(p.x);
             app.move(p.x, p.y);
             cursor();
@@ -489,7 +581,7 @@ struct App {
             if (LOWORD(lp) == HTCLIENT) { cursor(); return TRUE; }
             return DefWindowProc(window, msg, wp, lp);
         case WM_MOUSEWHEEL: {
-            if (app.priceMenuOpen) return 0;
+            if (app.priceMenuOpen || app.timingMenuOpen) return 0;
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ScreenToClient(window, &pt);
             const float x = pt.x * 96.f / dpi, y = pt.y * 96.f / dpi;
@@ -511,6 +603,25 @@ struct App {
         }
         case WM_KEYDOWN:
             if (app.drag != Drag::None) return 0;
+            if (app.timingMenuOpen) {
+                auto& i = app.timingMenuSelection;
+                if (wp == VK_LEFT || wp == VK_RIGHT) {
+                    i = TimingMenu::selected(app,toolbar.fps,wp == VK_RIGHT);
+                    break;
+                }
+                if (wp == VK_DOWN || wp == VK_UP) {
+                    const bool rate = i >= TimingMenu::split;
+                    if (!TimingMenu::enabled(app,i)) i = TimingMenu::selected(app,toolbar.fps,rate);
+                    const int start = rate ? TimingMenu::split : 0;
+                    const int length = (rate ? TimingMenu::count : TimingMenu::split) - start;
+                    do { i = start + (i - start + (wp == VK_UP ? length - 1 : 1)) % length; }
+                    while (!TimingMenu::enabled(app,i));
+                    break;
+                }
+                if (wp == VK_RETURN) { chooseTiming(window,i); break; }
+                app.timingMenuOpen = false;
+                if (wp == VK_ESCAPE || wp == 'H') break;
+            }
             if (app.priceMenuOpen) {
                 if (wp == VK_UP || wp == VK_DOWN) {
                     const int current = app.priceMenuSelection < 0 ? static_cast<int>(app.view.axisMode)
@@ -537,6 +648,9 @@ struct App {
             }
             else if (wp == VK_SPACE && !(lp & (1L << 30))) command(Pause);
             else if (wp == VK_OEM_PERIOD) app.singleStep();
+            else if (wp == VK_OEM_COMMA && app.source == Source::Replay) app.previousEvent();
+            else if (wp == 'H' && !(lp & (1L << 30)) && !(GetKeyState(VK_CONTROL) & 0x8000))
+                command(Timing);
             else if (wp == 'B' && !(lp & (1L << 30)) && !(GetKeyState(VK_CONTROL) & 0x8000))
                 app.action(DotStyle);
             else if (wp == 'V' && !(lp & (1L << 30)) && !(GetKeyState(VK_CONTROL) & 0x8000))
@@ -568,6 +682,7 @@ struct App {
             } else beginExit(window);
             return 0;
         case WM_DESTROY:
+            frames.stop();
             KillTimer(window, timerId);
             PostQuitMessage(0);
             return 0;

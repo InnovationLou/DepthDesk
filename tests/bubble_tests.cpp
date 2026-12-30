@@ -96,27 +96,33 @@ void check_individual_prints() {
     Market m;
     bm::Column c;
     c.trades = {{21987,100,false,true}, {21987,100,false,true}, {21968,9,true}};
-    c.prints = {{1262915,-50,2194800,2202600,'P',61578247,1699239},
-                {1298591,-50,2194800,2202600,'P',61578251,1699240},
-                {6518757,0,2194800,2196800,'E',61580068,0}};
+    c.eventSource = bm::EventSource::Futu;
+    c.openBid = c.bid = 21948;
+    c.openAsk = c.ask = 22026;
+    c.bids[0] = c.asks[0] = 100;
+    c.events = {{1262915,1,c.bid,c.ask,0,0,'T'},
+                {1298591,2,c.bid,c.ask,1,0,'T'},
+                {6500000,0,c.bid,c.ask,-1,0,'L'},
+                {6518757,3,c.bid,c.ask,2,0,'T'}};
     m.append(c);
     Layout l;
     l.build(m,0,0,2.5,1.,1.f);
     require(l.dots.size()==2 && find(l,21987,0).total()==200,"Default grouping lost volume");
     l.build(m,0,0,2.5,1.,1.f,true);
     require(l.dots.size()==3,"Individual prints merged");
-    l.hit(.01262915,21986.5,0);
-    require(l.hits.size()==2 && l.selected()->tradeIndex==0 && l.selected()->tick()==21986.5,
-            "Original execution lost subcent or timestamp");
-    l.hit(.01262915,21986.5,1);
+    l.hit(.01262915,21987,0);
+    require(l.hits.size()==2 && l.selected()->tradeIndex==0 && l.selected()->tick()==21987 &&
+            std::abs(l.selected()->center-.01262915)<1e-10, "Original execution lost price or push time");
+    l.hit(.01262915,21987,1);
     require(l.selected()->tradeIndex==1, "Overlapping raw trades could not be cycled");
     const auto& buy = find(l,21968,0);
-    require(std::abs(buy.center-.06518757)<1e-10 && buy.buys==9,"Trade not at exchange time");
-    c.prints.clear();
+    require(std::abs(buy.center-.06518757)<1e-10 && buy.buys==9,"Trade not at its push time");
+    c.events.clear();
+    c.eventSource = bm::EventSource::None;
     m.append(c);
     l.build(m,1,1,2.5,1.,1.f,true);
     require(l.dots.size()==3 && l.dots[0].center==1.5 && l.dots[0].tick()==21987,
-            "Missing ledger must retain frame precision");
+            "Snapshot-only trades must be centered in the frame");
 }
 
 void check_rollover() {

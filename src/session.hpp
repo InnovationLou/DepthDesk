@@ -35,7 +35,9 @@ class Session : public Workspace {
     int openingSpan_ = 1100;
     int focusNs_ = -1;
     int seekThrough_ = -1;
+    int seekEvents_ = -1;
     bool resumeVisible(bool step);
+    void showEventPrefix(int count);
     bool saveFailureReported_ = false;
     std::int64_t recordCount_ = 0;
     std::filesystem::path autoDirectory_;
@@ -44,8 +46,9 @@ class Session : public Workspace {
     std::string lastFeedMessage_;
     void change(Source next);
     void publish(std::shared_ptr<const Column> column);
-    bool drainFeed(int limit);
-    void capture();
+    bool drainFeed(int limit, bool includePreview = true);
+    bool livePreview() const;
+    void capture(std::shared_ptr<const Column> column);
     void beginRecording(const std::filesystem::path& path, bool automatic);
     void startPendingRecording();
     void finishWriter();
@@ -86,6 +89,7 @@ public:
     void seekTo(std::int64_t index, bool resume = false);
     void playPause();
     void singleStep();
+    void previousEvent();
     bool finished() const { return total > 0 && market.last() + 1 == total && !currentFull_; }
     void shutdown();
     static bool selfTest();

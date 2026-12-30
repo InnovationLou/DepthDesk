@@ -8,6 +8,7 @@
 #include <string>
 
 namespace bm {
+namespace recording { class Writer; }
 
 // Objects are movable. Use each instance from a single thread at a time.
 // Errors throw std::exceptions with UTF-8 messages. No background work here.
@@ -41,17 +42,14 @@ public:
     ~Recorder();
     Recorder(Recorder&&) noexcept;
     Recorder& operator=(Recorder&&) noexcept;
-    void start(const std::filesystem::path& path, const std::string& symbol);
-    // Auto-generated names must never replace an existing recording.
+    // Every recording is created exclusively to protect existing files.
     void startNew(const std::filesystem::path& path, const std::string& symbol);
     void write(const Column& column);
     void stop();
     [[nodiscard]] bool active() const noexcept;
 
 private:
-    void open(const std::filesystem::path& path, const std::string& symbol, bool exclusive);
-    struct State;
-    std::unique_ptr<State> state_;
+    std::unique_ptr<recording::Writer> writer_;
 };
 
 } // namespace bm

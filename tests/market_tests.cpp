@@ -1,5 +1,6 @@
 #include "test_market.hpp"
 #include "market.hpp"
+#include "depth_history.hpp"
 
 #include <array>
 #include <cmath>
@@ -48,6 +49,83 @@ void check_depth() {
             "Outside the ladder");
     require(c.depth(std::numeric_limits<int>::min()) == 0 &&
             c.depth(std::numeric_limits<int>::max()) == 0, "Distant prices");
+}
+
+void check_depth_history() {
+    Market market;
+    auto c = example();
+    market.append(c);
+    c.bid = 101;
+    c.bids[0] = 200;
+    c.bids[1] = 15;
+    market.append(c);
+    c.bids[1] = 8;
+    market.append(c);
+    c.bids[1] = 0;
+    market.append(c);
+    const auto earlier = bm::depthHistory(market, 2, 90000000, 100);
+    require(earlier.buy && earlier.current == 8 && earlier.changes.size() == 1 &&
+            earlier.changes.front().before == 15 && earlier.changes.front().frame == 2,
+            "Snapshot history followed the best quote instead of the price, or looked ahead");
+    const auto empty = bm::depthHistory(market, 3, 0, 100);
+    require(!empty.current && empty.changes.size() == 2 && empty.changes[0].before == 8 &&
+            !empty.changes[0].after && empty.changes[1].ageNs == Column::durationNs,
+            "Disappearing level lost its history");
+
+    Column gap;
+    gap.gap_center = 101;
+    market.append(gap);
+    c.bids[1] = 60;
+    market.append(c);
+    require(bm::depthHistory(market, 4, 0, 100).changes.empty() &&
+            bm::depthHistory(market, 5, 0, 100).changes.empty(), "Empty frame fabricated a change");
+    c.bids[1] = 10;
+    c.timestamp_ms = 800;
+    market.append(c);
+    require(bm::depthHistory(market, 6, 0, 100).changes.empty(), "History crossed a timestamp gap");
+    market.trimHistory(0);
+    require(bm::depthHistory(market, market.first(), 0, 100).changes.empty(), "Evicted frame in history");
+
+    Market live(Market::liveCapacity);
+    c = example();
+    for (int i = 0; i <= 602; ++i) {
+        c.bids[0] = i < 2 ? 100.f : i == 2 ? 200.f : 300.f;
+        live.append(c);
+    }
+    const auto recent = bm::depthHistory(live, live.last(), 0, 100);
+    require(recent.spanNs == 60'000'000'000 && recent.changes.size() == 1 &&
+            recent.changes.front().frame == 3 && recent.changes.front().before == 200,
+            "Snapshot window must include changes strictly after its starting state");
+}
+
+void check_depth_event_order() {
+    Column c;
+    c.eventSource = bm::EventSource::Futu;
+    c.openBid = 100;
+    c.openAsk = 101;
+    c.bid = 99;
+    c.ask = 100;
+    c.bids[0] = 10;
+    c.asks[0] = 6;
+    c.events = {{10, 0, 99, 100, -1, 2, 'L'}, {10, 0, 99, 100, -1, 3, 'L'}};
+    c.changes = {{100, 20, 0, true}, {100, 0, 15, false}, {100, 15, 6, false}};
+    Market market;
+    market.append(c);
+    auto result = bm::depthHistory(market, 0, 9, 100);
+    require(result.current == 20 && result.buy && result.changes.empty(), "Future side leaked");
+    result = bm::depthHistory(market, 0, 10, 100);
+    require(!result.buy && result.current == 6 && result.changes.size() == 2 &&
+            result.changes[0].before == 15 && result.changes[0].after == 6 &&
+            result.changes[1].before == 20 && result.changes[1].after == 15,
+            "Atomic side switch or equal-time updates produced a false intermediate size");
+    c.openBid = c.openAsk = 0;
+    c.events = {{10, 0, 99, 100, -1, 2, 'L'}};
+    c.changes = {{99, 0, 10, true}, {100, 0, 6, false}};
+    Market initial;
+    initial.append(c);
+    const auto first = bm::depthHistory(initial, 0, 12, 100);
+    require(first.current == 6 && first.changes.empty() && first.spanNs == 2,
+            "Initial book should not be labeled as a new order");
 }
 
 void check_feed() {
@@ -297,6 +375,8 @@ void check_demo() {
 int main() {
     try {
         check_depth();
+        check_depth_history();
+        check_depth_event_order();
         check_feed();
         check_historical_profile();
         check_history_budget();

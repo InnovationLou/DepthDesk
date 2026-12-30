@@ -222,6 +222,7 @@ int start(HINSTANCE instance, int show, int argc, wchar_t** argv) {
     if (!cli.offline()) return desktop.run(instance, show);
     if (cli.smoke) return FAILED(desktop.offScreen(nullptr)) ? 5 : 0;
 
+    if (cli.timing) desktop.command(Timing);
     if (cli.panel == DialogKind::Confirm)
         desktop.panel(cli.panel, L"退出将停止所有录制并保存文件。继续退出吗？");
     else if (cli.panel == DialogKind::Error)

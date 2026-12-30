@@ -21,8 +21,7 @@ struct Bubble {
     double center = 0;  // Absolute time in 100 ms bins, measured from the left edge.
     float radius = 0;   // DIPs.
     int tradeIndex = -1; // Only individual prints have a single source record.
-    int subcent = 0;
-    [[nodiscard]] double tick() const { return price + subcent / 100.; }
+    [[nodiscard]] double tick() const { return static_cast<double>(price); }
 
     [[nodiscard]] Seq total() const { return buys + sells + neutral; }
     void add(Seq index, const Trade& trade, double offset = .5) {
@@ -91,7 +90,6 @@ public:
                 auto& dot = dots.emplace_back(Bubble{t.price});
                 dot.add(i, t, offset);
                 dot.tradeIndex = p.index;
-                dot.subcent = p.subcent;
                 return;
             }
             // An entire block may pass without a trade, or many prints may

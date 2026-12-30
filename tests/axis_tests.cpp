@@ -164,7 +164,7 @@ void interactions() {
     check(v.row == PriceAxis::defaultRow && v.center == 20001, "Seek kept old range");
 }
 
-// Optional local CSV arguments exercise every 100 ms interval and skipped
+// Optional local DDR arguments exercise every 100 ms interval and skipped
 // renders at high replay speeds. CTest never needs a downloaded dataset.
 void audit(const std::filesystem::path& path) {
     Workspace w(Source::Replay);

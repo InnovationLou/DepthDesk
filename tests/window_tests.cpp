@@ -17,13 +17,12 @@ struct Fixture {
     fs::path dir = fs::temp_directory_path() / (L"DepthDesk-window-" +
         std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
     fs::path record = dir / L"录制", replay = dir / L"回放";
-    fs::path csv = record / L"盘中录制.csv", tail = record / L"关闭时保存.csv";
+    fs::path capture = record / L"盘中录制.DDR", tail = record / L"关闭时保存.ddr";
     Fixture() { CHECK(fs::create_directory(dir)); }
     ~Fixture() {
         std::error_code ec;
         fs::remove_all(record, ec);
-        for (const auto& path : {csv, tail, fs::path(csv).replace_extension(".events"),
-                                 fs::path(tail).replace_extension(".events"), record, replay, dir / L"folders.txt",
+        for (const auto& path : {replay, dir / L"folders.txt",
                                  dir / L"subscriptions.txt", dir})
             fs::remove(path, ec);
     }
@@ -152,6 +151,15 @@ void checkPriceAxis(HWND w, App& app, const auto& wait) {
 }
 
 void run() {
+    const auto acceptsReplay = [](std::wstring file) {
+        wchar_t app[] = L"DepthDesk", flag[] = L"--replay";
+        wchar_t* args[] = {app, flag, file.data()};
+        Options parsed;
+        return parsed.parse(3, args) && parsed.replay.size() == 1 && parsed.replay.front() == file;
+    };
+    CHECK(acceptsReplay(L"行情.DdR") && acceptsReplay(L"NVDA.ddr"));
+    CHECK(!acceptsReplay(L"行情.csv") && !acceptsReplay(L"行情.events") &&
+          !acceptsReplay(L"行情.ddr.bak") && !acceptsReplay(L"行情"));
     Fixture files;
     Options options;
     options.profile = files.dir;
@@ -176,6 +184,20 @@ void run() {
     const HWND w = owner.hwnd;
     CHECK(w && !IsWindowVisible(w));
     app.setupDialogs(w);
+    // Drive two real timer notifications in this hidden window, including the
+    // re-arm after the first tick. Older Windows builds may use WM_TIMER.
+    for (int pulse = 0; pulse < 2; ++pulse) {
+        MSG msg{};
+        const auto deadline = Clock::now() + std::chrono::seconds(2);
+        while (!PeekMessage(&msg,w,frameReady,frameReady,PM_REMOVE) &&
+               !PeekMessage(&msg,w,WM_TIMER,WM_TIMER,PM_REMOVE)) {
+            CHECK(Clock::now() < deadline);
+            Sleep(2);
+        }
+        const auto before = app.previous;
+        DispatchMessage(&msg);
+        CHECK(app.previous > before);
+    }
     const auto paint = [&] { CHECK(SUCCEEDED(app.drawWindow(w))); };
     const auto wait = [&](auto ready) {
         const auto deadline = Clock::now() + std::chrono::seconds(6);
@@ -279,7 +301,7 @@ void run() {
     click(toggle.left + 10, toggle.top + 10);
     CHECK(!live.autoRecordEnabled() && !live.recording && !loadFolders(files.dir / L"folders.txt").autoRecord);
     wait([&] { return !tabs.anySaving(); });
-    CHECK(!dialogs.active() && fs::file_size(saved) > 0);
+    CHECK(!dialogs.active() && saved.extension() == L".ddr" && fs::file_size(saved) > 0);
 
     key(w,'K',true);
     paint();
@@ -297,13 +319,20 @@ void run() {
         paint();
         wchar_t proposed[128]{};
         GetWindowText(second,proposed,static_cast<int>(std::size(proposed)));
-        CHECK(std::wstring_view(proposed).starts_with(L"FUTU-NVDA-"));
-        SetWindowText(second,file.filename().c_str());
+        CHECK(std::wstring_view(proposed).starts_with(L"FUTU-NVDA-") &&
+              std::wstring_view(proposed).ends_with(L".ddr"));
+        for (const auto suffix : {L".csv", L".events"}) {
+            const auto invalid = fs::path(file).replace_extension(suffix);
+            SetWindowText(second,invalid.c_str());
+            key(second,VK_RETURN);
+            CHECK(dialogs.kind() == DialogKind::Record && !tabs.active().recording && !fs::exists(invalid));
+        }
+        SetWindowText(second,(file == files.tail ? file.stem() : file.filename()).c_str());
         key(second,VK_RETURN);
         CHECK(!dialogs.active() && tabs.active().recording && tabs.active().recordingPath() == file);
         for (int i = 0; i < 3; ++i) tabs.tick(100);
     };
-    capture(files.csv);
+    capture(files.capture);
     key(w,VK_TAB,true);
     CHECK(tabs.activeIndex() == 0 && tabs.at(1).recording);
     for (int i = 0; i < 3; ++i) tabs.tick(100);
@@ -314,14 +343,14 @@ void run() {
     CHECK(tabs.count() == 2 && tabs.active().recording);
     app.command(Record);
     wait([&] { return !tabs.anySaving(); });
-    CHECK(fs::file_size(files.csv) > 0);
+    CHECK(fs::file_size(files.capture) > 0);
 
     key(w,'O',true);
     paint();
     wchar_t path[32768]{};
     GetWindowText(first, path, static_cast<int>(std::size(path)));
     CHECK(files.replay == path);
-    SetWindowText(second,files.csv.c_str());
+    SetWindowText(second,files.capture.c_str());
     key(second,VK_RETURN);
     wait([&] { return !tabs.active().loading; });
     CHECK(tabs.count() == 3 && !tabs.active().error && tabs.active().source == Source::Replay &&
@@ -333,6 +362,43 @@ void run() {
     CHECK(layout.compact && layout.buttons[Seek].right - layout.buttons[Seek].left > 100);
     CHECK(layout.buttons[AutoRecord].right == 0 && !tabs.active().enabled(AutoRecord));
     checkPriceAxis(w, app, wait);
+    // Snapshot-only DDR recordings can coarsen their snapshots but cannot
+    // invent sub-frame timing, including at the minimum window width.
+    auto& replay = tabs.active();
+    const auto timing = layout.buttons[Timing];
+    CHECK(timing.left > 408 && timing.right <= layout.bounds.right);
+    CHECK(app.toolbar.fps == 40 && !replay.eventData());
+    click(timing.left+12,timing.top+10);
+    CHECK(replay.timingMenuOpen && !replay.priceMenuOpen);
+    CHECK(TimingMenu::item(layout,0).top-34 > Layout::chartTop);
+    paint();
+    const auto choose = [&](int index) {
+        const auto b = TimingMenu::item(layout,index);
+        click(b.left+10,b.top+10);
+    };
+    choose(1);
+    CHECK(replay.timingMenuOpen && replay.heatInterval() == 100);
+    choose(TimingMenu::split-2);
+    CHECK(!replay.timingMenuOpen && replay.heatInterval() == 500);
+    key(w,'H');
+    key(w,VK_RIGHT);
+    key(w,VK_DOWN);
+    key(w,VK_RETURN);
+    CHECK(app.toolbar.fps == 60 && replay.heatInterval() == 500 && !replay.timingMenuOpen);
+    key(w,'H');
+    choose(TimingMenu::count-1);
+    CHECK(app.toolbar.fps == 120);
+    key(w,'H');
+    key(w,VK_ESCAPE);
+    CHECK(!replay.timingMenuOpen && app.toolbar.fps == 120);
+    replay.seekTo(1);
+    wait([&] { return !replay.loading; });
+    key(w,VK_OEM_COMMA);
+    wait([&] { return !replay.loading; });
+    CHECK(replay.market.last() == 0 && replay.paused && !dialogs.active());
+    key(w,VK_OEM_PERIOD);
+    wait([&] { return !replay.loading && replay.market.last() == 1; });
+    CHECK(replay.heatInterval() == 500);
     const auto speed = tabs.active().layout.buttons[Speed];
     click(speed.left+10,speed.top+10);
     CHECK(dialogs.kind() == DialogKind::Speed);
@@ -341,6 +407,32 @@ void run() {
     CHECK(tabs.active().rate == 2 && !dialogs.active());
     key(w,'W',true);
     CHECK(tabs.count() == 2 && tabs.active().source == Source::Futu && tabs.active().symbol == L"NVDA");
+    tabs.connect(L"PREVIEW",22222);
+    app.changedTab();
+    tabs.tick(25);
+    paint();
+    auto& preview = tabs.active();
+    CHECK(preview.eventData() && !preview.heatInterval() && app.toolbar.fps == 120);
+    const auto plot = preview.layout.plot;
+    SendMessage(w, WM_RBUTTONDOWN, 0, MAKELPARAM(std::lround((plot.left+15)*app.dpi/96),
+                                                std::lround((plot.top+15)*app.dpi/96)));
+    CHECK(preview.timingMenuOpen && !preview.view.crosshair);
+    key(w,VK_ESCAPE);
+    CHECK(!preview.timingMenuOpen);
+    const auto heat = preview.layout.buttons[Heat];
+    SendMessage(w, WM_RBUTTONDOWN, 0, MAKELPARAM(std::lround((heat.left+5)*app.dpi/96),
+                                                std::lround((heat.top+5)*app.dpi/96)));
+    CHECK(preview.timingMenuOpen);
+    const auto head = preview.market.head();
+    key(w,VK_DOWN);
+    key(w,VK_RETURN);
+    CHECK(preview.heatInterval() == 1 && preview.market.head() == head);
+    key(w,'H');
+    key(w,VK_UP);
+    key(w,VK_RETURN);
+    CHECK(preview.heatInterval() == 0 && preview.market.head() == head);
+    key(w,'W',true);
+    CHECK(tabs.count() == 2 && tabs.active().symbol == L"NVDA");
     paint();
     capture(files.tail);
     SendMessage(w, WM_CLOSE, 0, 0);

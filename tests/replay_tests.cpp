@@ -1,11 +1,12 @@
-#include "test_market.hpp"
 #include "replay.hpp"
+#include "test_market.hpp"
 
 #include <array>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string_view>
 
@@ -15,6 +16,9 @@ using bm::Market;
 using bm::Column;
 using bm::Replay;
 using bm::Recorder;
+using bm::EventSource;
+constexpr auto opening = bm::test::TestMarket::open_ms;
+const fs::path demo = "tests/fixtures/NVDA-demo.ddr";
 
 void require(bool condition, const char* reason) {
     if (!condition) throw std::runtime_error(reason);
@@ -23,22 +27,12 @@ void require(bool condition, const char* reason) {
 struct Scratch {
     fs::path root = fs::temp_directory_path() / ("DepthDesk-tests-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    fs::path file = root / L"录制与回放.csv";
-    fs::path ledger = root / L"录制与回放.prints.csv";
-    fs::path events = root / L"录制与回放.events";
+    fs::path file = root / u8"录制与回放.ddr";
     Scratch() { require(fs::create_directory(root), "Cannot create test directory"); }
     ~Scratch() {
         std::error_code ec;
         fs::remove(file, ec);
-        fs::remove(ledger, ec);
-        fs::remove(events, ec);
         fs::remove(root, ec);
-    }
-    void write(std::string_view data) const {
-        std::ofstream out(file, std::ios::binary);
-        out << data;
-        out.close();
-        require(out.good(), "Cannot write test fixture");
     }
 };
 
@@ -53,51 +47,28 @@ void expect_error(Action operation, std::string_view reason = {}) {
     throw std::runtime_error("Expected a failure");
 }
 
-void check_examples() {
-    Market market = bm::test::TestMarket{};
-    require(market.timestamp_ms(0) == bm::test::TestMarket::open_ms &&
-            market.timestamp_ms(10) - market.timestamp_ms(0) == 1000, "Demo wall clock");
+void check_demo() {
     Replay reader;
-    reader.open("tests/fixtures/NVDA-demo.csv");
-    require(reader.symbol() == "US.NVDA" && reader.size() == 750 && reader.position() == -1,
-            "Demo file identity");
+    reader.open(demo);
+    require(reader.symbol() == "US.NVDA" && reader.size() == 750 && reader.position() == -1 &&
+            reader.hasEvents() && reader.warning().empty(), "Demo file identity");
+    require(reader.timestamp_ms(749) - reader.timestamp_ms(0) == 74900, "Demo wall clock");
+    Market market;
     reader.seek(market, 749);
-    require(market.at(0).bids[47] > 0 && market.at(0).bids[48] == 0, "Recorded depth window");
-    reader.open("tests/fixtures/top-of-book.csv");
-    require(reader.size() == 10 && reader.timestamp_ms(0) == bm::test::TestMarket::open_ms, "Simple CSV time");
-    reader.seek(market, 0);
-    const auto& first = market.at(0);
-    require(first.bid == 14000 && first.ask == 14001 && first.depth(14000) == 300 &&
-            first.depth(14001) == 80 && first.depth(13999) == 0, "Closing quote or spurious depth");
-    require(first.trades.size() == 2 && first.trades[0].buy && first.trades[0].size == 20 &&
-            !first.trades[1].buy && first.trades[1].size == 40, "Same-bin print order");
-    require(reader.step(market) && reader.position() == 1 && market.last() == 1, "Single step");
-    reader.seek(market, 4);
-    require(market.session_neutral_volume(14001) == 30 && market.session_volume(14001, false) == 0,
-            "Neutral prints counted as sells");
-    std::array<std::int64_t, 2> neutral{};
-    market.session_neutral_until(3, 14000, neutral);
-    require(neutral[1] == 0, "Neutral volume leaked into earlier history");
-    market.session_neutral_until(4, 14000, neutral);
-    require(neutral[1] == 30, "Neutral volume missing from profile");
-    reader.open("tests/fixtures/multi-level.csv");
-    reader.seek(market, 2);
-    require(market.at(0).depth(13998) == 80 && market.at(0).depth(13999) == 0 &&
-            market.at(2).depth(13998) == 0 && market.at(2).depth(13997) == 90,
-            "Sparse gaps must not create resting orders");
-    reader.open("tests/fixtures/trades-only.csv");
-    reader.seek(market, reader.size() - 1);
-    require(reader.size() == 31 && market.at(0).trades.size() == 2, "Sparse print timeline");
-    for (auto i = market.first(); i <= market.last(); ++i)
-        require(!market.at(i).has_bid() && !market.at(i).has_ask(), "Invented depth in trades-only data");
-    require(market.at(1).trades.empty() && market.center_tick(1) == 14000 &&
-            market.timestamp_ms(10) - market.timestamp_ms(0) == 1000, "Empty clock interval");
+    bool hasBook = false, hasTrade = false;
+    for (auto i = market.first(); i <= market.last(); ++i) {
+        const auto& c = market.at(i);
+        require(c.eventSource == EventSource::Futu, "Demo lost event timeline");
+        hasBook = hasBook || (c.has_bid() && c.has_ask());
+        hasTrade = hasTrade || !c.trades.empty();
+    }
+    require(hasBook && hasTrade, "Missing demo book or executions");
 }
 
-void check_round_trip() {
+void check_snapshots() {
     Scratch temp;
     Column row;
-    row.timestamp_ms = bm::test::TestMarket::open_ms;
+    row.timestamp_ms = opening;
     row.bid = 14000;
     row.ask = 14003;
     row.bids[0] = 500;
@@ -107,11 +78,12 @@ void check_round_trip() {
     row.extra_asks = {{14131, 60.f}, {14888, 200.f}};
     row.trades = {{14000, 10, false}, {14003, 15, true}, {14001, 22, false, true}};
     Recorder sink;
-    sink.start(temp.file, "US.NVDA");
+    sink.startNew(temp.file, "US.NVDA");
     sink.write(row);
+    const auto first = row;
     expect_error([&] { sink.write(row); });
     row.timestamp_ms += 100;
-    row.trades.clear();
+    row.trades = {{14001, 8, false, true}};
     row.ask = 0;
     row.asks.fill(0);
     row.extra_asks.clear();
@@ -119,86 +91,91 @@ void check_round_trip() {
     sink.stop();
     sink.stop();
     require(!sink.active(), "Stop must close the file");
+    expect_error([&] { sink.write(row); });
+
     Replay reader;
     reader.open(temp.file);
-    require(reader.size() == 2 && reader.warning().empty() && !reader.hasEvents() &&
-            !fs::exists(temp.events), "Complete snapshot recording");
+    require(reader.size() == 2 && reader.warning().empty() && !reader.hasEvents(), "Snapshot recording");
     Column out;
-    require(reader.read_next(out) && out.depth(13873) == 137 && out.depth(13872) == 42 &&
-            out.depth(12000) == 41 && out.depth(14131) == 60 && out.depth(14888) == 200,
-            "Extended ladder changed in recording");
-    require(out.trades.size() == 3 && out.trades.back().neutral && out.trades.back().size == 22,
-            "Trade order and side in recording");
-    require(reader.read_next(out) && out.has_bid() && !out.has_ask() && out.reference_tick() == out.bid,
-            "One-sided market changed in recording");
+    require(reader.read_next(out) && out.timestamp_ms == opening && out.depth(13873) == 137 &&
+            out.depth(13872) == 42 && out.depth(12000) == 41 && out.depth(14131) == 60 &&
+            out.depth(14888) == 200 && out.depth(13999) == 0, "Sparse ladder changed");
+    require(out.trades == first.trades, "Trade order or direction changed");
+    require(reader.read_next(out) && out.has_bid() && !out.has_ask() && out.reference_tick() == out.bid &&
+            out.depth(14131) == 0, "One-sided market changed");
     require(!reader.read_next(out) && reader.position() == 1, "Read beyond EOF");
-    reader = Replay{};
-    std::ofstream(temp.file, std::ios::app | std::ios::binary) << "2026-01-05 09:30:00.200,US.NV";
-    reader.open(temp.file);
-    require(reader.size() == 2 && !reader.warning().empty(), "Incomplete recording tail not reported");
+    Market market;
+    reader.seek(market, 0);
+    require(reader.step(market) && market.session_neutral_volume(14001) == 30 &&
+            market.session_volume(14001, false) == 0, "Neutral prints counted as sells");
+    std::array<std::int64_t, 2> neutral{};
+    market.session_neutral_until(0, 14000, neutral);
+    require(neutral[1] == 22, "Neutral volume leaked into earlier history");
+    market.session_neutral_until(1, 14000, neutral);
+    require(neutral[1] == 30, "Neutral volume missing from profile");
 }
 
-void check_exclusive_recording() {
+void check_paths() {
     Scratch temp;
     Recorder sink;
-    for (const auto& occupied : {temp.file, temp.events, temp.ledger}) {
-        std::ofstream(occupied, std::ios::binary) << "keep";
-        expect_error([&] { sink.startNew(temp.file, "US.NVDA"); });
-        require(!sink.active() && (occupied == temp.file || !fs::exists(temp.file)),
-                "Rejected recording left a CSV behind");
-        std::ifstream input(occupied, std::ios::binary);
-        std::string content;
-        std::getline(input, content);
-        require(content == "keep" && fs::file_size(occupied) == 4, "Existing file was overwritten");
-        input.close();
-        fs::remove(occupied);
+    Replay reader;
+    for (const auto& path : {temp.root / "capture", temp.root / "capture.ddr.txt",
+                             temp.root / "capture.csv", temp.root / "capture.events"}) {
+        expect_error([&] { sink.startNew(path, "US.TEST"); }, ".ddr");
+        expect_error([&] { reader.open(path); }, ".ddr");
+        require(!fs::exists(path) && !sink.active(), "Rejected path left a file behind");
     }
-
-    sink.startNew(temp.file, "US.NVDA");
-    Recorder concurrent;
-    expect_error([&] { concurrent.startNew(temp.file, "US.NVDA"); });
+    expect_error([&] { sink.startNew(temp.file, "bad symbol"); });
+    require(!fs::exists(temp.file), "Rejected symbol left a file behind");
+    sink.startNew(temp.file, "US.TEST");
+    Recorder second;
+    expect_error([&] { second.startNew(temp.file, "US.OTHER"); });
+    require(sink.active() && !second.active(), "Concurrent writer replaced live recording");
     Column c;
-    c.timestamp_ms = bm::test::TestMarket::open_ms;
-    c.eventSource = bm::EventSource::Futu;
-    c.openBid = c.bid = 14000;
-    c.bids[0] = 100;
-    c.trades = {{14000, 9, false}};
-    c.events = {{200, 11, 14000, 0, 0, 0, 'T', 0}};
-    sink.write(c);
-    c.timestamp_ms += Market::interval_ms;
-    c.trades.clear();
-    c.events.clear();
+    c.timestamp_ms = opening;
+    c.trades = {{1234, 37, true}};
     sink.write(c);
     sink.stop();
-    Replay replay;
-    replay.open(temp.file);
-    Column row;
-    require(!sink.active() && !concurrent.active() && replay.hasEvents() && replay.warning().empty() &&
-            replay.size() == 2 && replay.read_next(row) && row.events.size() == 1 &&
-            row.events.front().offsetNs == 200 && row.trades.at(0).size == 9 &&
-            replay.read_next(row) && row.events.empty() && row.timestamp_ms == c.timestamp_ms,
-            "Exclusive recording did not preserve the event stream");
+    const auto bytes = fs::file_size(temp.file);
+    expect_error([&] { sink.startNew(temp.file, "US.OTHER"); });
+    require(!sink.active() && bytes == fs::file_size(temp.file), "Recording was overwritten");
+    reader.open(temp.file);
+    Column saved;
+    require(reader.symbol() == "US.TEST" && reader.read_next(saved) && saved.trades == c.trades,
+            "Rejected write damaged original recording");
+    require(std::distance(fs::directory_iterator(temp.root), fs::directory_iterator()) == 1,
+            "Recording depends on additional files");
 }
 
-void check_long_replay() {
+void check_long_replay(bool detailed) {
     Scratch temp;
+    if (detailed) temp.file.replace_extension(".DDR");
     Recorder sink;
-    sink.start(temp.file, "US.TEST");
+    sink.startNew(temp.file, "US.TEST");
     Column row;
     row.bid = 100;
     row.bids[0] = 125;
     row.trades = {{100, 5, true}, {100, 3, false}, {100, 2, false, true}};
+    if (detailed) {
+        row.eventSource = EventSource::Futu;
+        row.openBid = row.bid;
+        row.events = {{1,1,100,0,0,0,'T',0}, {1,2,100,0,1,0,'T',0}, {9,3,100,0,2,0,'T',0}};
+    }
     constexpr int count = Market::capacity + 2503;
     for (int i = 0; i < count; ++i) {
-        row.timestamp_ms = bm::test::TestMarket::open_ms + i * 100;
+        row.timestamp_ms = opening + i * 100;
+        if (detailed) row.events.back().sourceMs = row.timestamp_ms + 1;
         sink.write(row);
     }
     sink.stop();
     Replay reader;
     reader.open(temp.file);
+    require(reader.hasEvents() == detailed, "Event stream type changed");
     Market market;
     for (int index : {count - 1, 0, 7200, 8500, 124, count - 1}) {
         reader.seek(market, index);
+        if (detailed) require(market.at(index).events.back().sourceMs == opening + index * 100 + 1,
+                              "Wrong event block after long seek");
         const auto retained = std::min(index + 1, Market::capacity);
         require(reader.position() == index && market.last() == index &&
                 market.first() == index + 1 - retained && market.volume(100, true) == retained * 5,
@@ -222,98 +199,37 @@ void check_long_replay() {
 }
 
 void check_cancel_open() {
+    Scratch temp;
+    Recorder sink;
+    sink.startNew(temp.file, "US.TEST");
+    Column c;
+    c.trades = {{14000, 33, true}};
+    for (int i = 0; i < 10; ++i) {
+        c.timestamp_ms = opening + 100 * i;
+        sink.write(c);
+    }
+    sink.stop();
     Replay reader;
     Market market;
-    reader.open("tests/fixtures/top-of-book.csv");
+    reader.open(temp.file);
     reader.seek(market, 4);
     std::stop_source cancelled;
     cancelled.request_stop();
-    expect_error([&] { reader.open("tests/fixtures/NVDA-demo.csv", cancelled.get_token()); }, "回放索引已取消");
-    require(reader.symbol() == "NVDA" && reader.size() == 10 && reader.position() == 4,
-            "Cancelled import replaced the existing index or cursor");
-    require(reader.step(market) && market.timestamp_ms(5) == bm::test::TestMarket::open_ms + 500,
-            "Could not continue the original replay after cancellation");
-    std::stop_source fresh;
-    reader.open("tests/fixtures/NVDA-demo.csv", fresh.get_token());
-    require(reader.position() == -1 && reader.size() == 750, "Cancellation affected a later import");
-}
-
-void check_print_audit() {
-    Scratch temp;
-    temp.write("timestamp,symbol,bids,asks,trades,end\n"
-               "2026-06-12 09:31:05.800,SOXL,219.48:100,220.23:201,219.87:100:N|219.68:9:B,OK\n"
-               "2026-06-12 09:31:06.000,SOXL,219.48:100,220.23:101,,OK\n"
-               "2026-06-12 09:31:06.100,SOXL,219.47:1,220.15:27,219.48:2:S,OK\n");
-    const std::string header = "timestamp,price,shares,side,bid,ask,type,seq,match,frame,csv_price,symbol\n";
-    const std::string prefix = header +
-        "2026-06-12 09:31:05.812345678,219.8650,100,N,,219.6800,P,10,55,2026-06-12 09:31:05.800,219.87,SOXL\n"
-        "2026-06-12 09:31:05.812345678,219.6800,9,B,219.4800,219.6800,E,11,56,2026-06-12 09:31:05.800,219.68,SOXL\n";
-    const std::string last =
-        "2026-06-12 09:31:06.199999999,219.4849,2,S,219.4800,,C,12,18446744073709551615,2026-06-12 09:31:06.100,219.48,SOXL\n";
-    const auto write = [&](const std::string& text) {
-        std::ofstream f(temp.ledger, std::ios::binary);
-        f << text;
-        f.close();
-        require(f.good(), "Cannot write print fixture");
-    };
-    Replay reader;
-    Column c;
-    reader.open(temp.file);
-    require(reader.warning().empty() && reader.read_next(c) && c.prints.empty(), "Missing ledger is optional");
-    write(prefix + last);
-    reader.open(temp.file);
-    require(reader.warning().empty() && reader.read_next(c) && c.prints.size() == 2, "Valid ledger rejected");
-    const auto& first = c.prints.front();
-    require(first.offsetNs == 12345678 && first.bid == 0 && first.ask == 2196800 &&
-            first.type == 'P' && first.subcent == -50 && first.sequence == 10 && first.match == 55 &&
-            c.prints[1].type == 'E' && c.prints[1].subcent == 0, "Incorrect print details");
-    Market m;
-    fs::remove(temp.ledger);
-    reader.seek(m, 3);
-    require(m.at(0).prints.size() == 2 && m.at(1).prints.empty() && m.at(2).prints.empty() &&
-            m.at(3).prints.size() == 1 && m.at(3).prints.front().subcent == 49 &&
-            m.at(3).prints.front().offsetNs == 99999999 && m.at(3).prints.front().match == UINT64_MAX,
-            "Ledger gaps, seek or file mutation");
-    reader.seek(m, 2);
-    require(reader.step(m) && m.at(3).prints.front().sequence == 12, "Resume lost matched print");
-
-    const auto invalid = [&](const std::string& text) {
-        write(text);
-        reader.open(temp.file);
-        require(reader.warning().find("逐笔核对表") != std::string::npos, "Invalid ledger accepted");
-        reader.seek(m, 3);
-        require(m.at(0).prints.empty() && m.at(3).prints.empty() &&
-                m.at(0).trades.size() == 2 && m.at(3).trades[0].size == 2,
-                "Partially applied ledger or modified original trades");
-    };
-    invalid(prefix);
-    invalid(prefix + last + last);
-    invalid(prefix + std::string(600, '0'));
-    const auto mismatch = [&](std::string_view old, std::string_view replacement) {
-        std::string data = prefix + last;
-        data.replace(data.rfind(old), old.size(), replacement);
-        invalid(data);
-    };
-    mismatch("csv_price", "price");
-    mismatch("SOXL", "SOXX");
-    mismatch(".100,", ".000,");
-    mismatch(".199999999", ".200000000");
-    mismatch(".812345678", ".812345677");
-    mismatch("219.4849", "219.4850");
-    mismatch("219.48,", "219.49,");
-    mismatch(",2,S,", ",3,S,");
-    mismatch(",2,S,", ",2,B,");
-    mismatch(",C,12,", ",X,12,");
-    mismatch(",C,12,", ",C,11,");
-    mismatch("18446744073709551615", "18446744073709551616");
+    expect_error([&] { reader.open(demo, cancelled.get_token()); }, "取消");
+    require(reader.symbol() == "US.TEST" && reader.size() == 10 && reader.position() == 4,
+            "Cancelled import replaced existing index or cursor");
+    require(reader.step(market) && market.timestamp_ms(5) == opening + 500,
+            "Could not continue replay after cancellation");
+    reader.open(demo);
+    require(reader.position() == -1 && reader.size() == 750, "Cancellation affected later import");
 }
 
 void check_events() {
     Scratch temp;
     Recorder sink;
-    sink.start(temp.file, "US.NVDA");
+    sink.startNew(temp.file, "US.NVDA");
     Column c;
-    c.timestamp_ms = bm::test::TestMarket::open_ms;
+    c.timestamp_ms = opening;
     c.eventSource = bm::EventSource::Futu;
     c.openBid = 100; c.openAsk = 105;
     c.bid = 101; c.ask = 110;
@@ -327,6 +243,7 @@ void check_events() {
     };
     c.changes = {{100,40,0,true}, {105,10,0,false}, {101,0,80,true},
                  {110,0,50,false}, {101,80,81,true}};
+    const auto observed = c;
     sink.write(c);
     c.timestamp_ms += 100;
     c.openBid = c.bid; c.openAsk = c.ask;
@@ -343,195 +260,140 @@ void check_events() {
     c.events.clear(); c.changes.clear();
     sink.write(c); // A real gap resets continuity.
     sink.stop();
-    constexpr int f2 = 17 + 24 + 3*37 + 5*13;
-    constexpr int f3 = f2 + 24;
-    const auto original = [&] {
-        std::ifstream f(temp.events, std::ios::binary);
-        return std::string(std::istreambuf_iterator<char>(f), {});
-    }();
-    require(original.starts_with("DDEVT001US.NVDA") && original[16] == 2 &&
-            original.size() == f3 + 24 + 37 + 4*13 + 24, "Event file format");
-    expect_error([&] { sink.start(temp.file,"US.NVDA"); }, "逐事件");
     Replay reader;
     reader.open(temp.file);
     require(reader.hasEvents() && reader.warning().empty() && reader.size()==6, "Event recording rejected");
     Market m;
     reader.seek(m,5);
     const auto& first = m.at(0);
-    require(first.eventSource == bm::EventSource::Futu && first.events.size()==3 &&
-            first.events[1].sequence == UINT64_MAX && first.events[1].sourceMs == 1760000000000LL &&
+    require(first.eventSource == EventSource::Futu && first.events == observed.events &&
+            first.trades == observed.trades && first.changes == observed.changes &&
             first.depthAt(100,0)==40 && first.depthAt(101,2)==80 && first.depthAt(101,3)==81 &&
             first.depthAt(1000,0)==300 && first.eventCount(0)==2, "Event timing, reversal or payload");
-    require(m.at(1).detailed() && m.at(1).events.empty() && m.at(2).depthAt(101,0)==81 &&
-            m.at(2).depthAt(101,1)==5 && m.at(3).detailed() && m.at(4).events.empty() &&
-            m.at(3).bid==0 && m.at(3).ask==0 && m.at(4).trades.empty() &&
-            m.at(5).detailed() && m.at(5).openBid==99, "Side switch, silent frame or gap");
-    reader.seek(m,1);
+    require(m.at(1).detailed() && m.at(1).events.empty() && m.at(1).depth(101)==81 &&
+            m.at(2).depthAt(101,0)==81 && m.at(2).depthAt(101,1)==5 &&
+            m.at(3).detailed() && m.at(4).events.empty() && !m.at(3).has_bid() &&
+            !m.at(3).has_ask() && m.at(4).trades.empty() && m.at(5).openBid==99,
+            "Side switch, silent frame or gap");
+    for (int i : {5, 0, 3, 2, 1}) {
+        reader.seek(m, i);
+        require(m.session_volume(101, false) == 55 && m.timestamp_ms(i) == opening + i * 100,
+                "Inconsistent event replay after seek");
+    }
     require(reader.step(m) && m.at(2).changes.size()==4 && m.at(2).openAsk==110, "Resume event seek");
-    auto invalid = [&](std::string bytes) {
-        reader = Replay{};
-        std::ofstream(temp.events, std::ios::binary) << bytes;
-        reader.open(temp.file);
-        reader.seek(m,5);
-        require(!reader.hasEvents() && reader.warning().find("逐事件") != std::string::npos &&
-                !m.at(0).detailed() && m.at(0).events.empty() && m.at(0).changes.empty() &&
-                m.at(0).trades.at(0).size==55 && m.at(2).ask==101,
-                "Bad event file should be ignored entirely");
-    };
-    invalid(original.substr(0,original.size()-1));
-    invalid(original+"x");
-    for (int index : {0,8,16,17,17+8,17+19,17+24+12,17+24+28,
-                      17+24+3*37+12, f2+8, f3+24+37+4, f3+24+37+2*13+8}) {
-        auto bytes = original;
-        bytes[index] = '\x7f';
-        invalid(bytes);
-    }
-    reader = Replay{};
-    std::ofstream(temp.events,std::ios::binary) << original;
-    std::string csv;
-    {
-        std::ifstream f(temp.file,std::ios::binary);
-        csv.assign(std::istreambuf_iterator<char>(f), {});
-    }
-    // Change a distant level with no corresponding delta. BBO still matches.
-    csv.replace(csv.find("10.00:300",csv.find("10.00:300")+1),9,"10.00:301");
-    temp.write(csv);
-    invalid(original);
 }
 
-void check_event_print_link() {
+void check_gaps() {
     Scratch temp;
-    Column c;
-    c.timestamp_ms = bm::test::TestMarket::open_ms;
-    c.eventSource = bm::EventSource::Nasdaq;
-    c.openBid = c.bid = 21948;
-    c.openAsk = c.ask = 21968;
-    c.bids[0] = 100;
-    c.asks[0] = 11;
-    c.trades = {{21968,9,true}, {21958,25,false,true}};
-    c.events = {{1,5,21948,21968,0,1,'E',0}, {2,6,21948,21968,1,1,'P',0}};
-    c.changes = {{21968,20,11,false}};
     Recorder sink;
-    sink.start(temp.file,"SOXL");
+    sink.startNew(temp.file, "US.TEST");
+    Column c;
+    c.timestamp_ms = opening + 100;
+    c.trades = {{14001,100,true}, {14000,20,false}};
     sink.write(c);
+    c.timestamp_ms += 300000;
+    c.trades = {{14000,15,false,true}};
+    sink.write(c);
+    c.timestamp_ms = opening + 86400100;
+    c.trades = {{14002,10,false}};
+    sink.write(c);
+    sink.stop();
+
+    Replay reader;
+    reader.open(temp.file);
+    require(reader.size() == 3002 && !reader.warning().empty(), "Overnight gap warning");
+    Market market;
+    reader.seek(market, 3001);
+    require(market.timestamp_ms(0) == opening + 100 && market.timestamp_ms(3001) == opening + 86400100 &&
+            market.session_neutral_volume(14000) == 15 && market.at(0).trades.size() == 2 &&
+            market.at(1).trades.empty() && market.center_tick(1) == 14000 &&
+            market.timestamp_ms(10) - market.timestamp_ms(0) == 1000, "Empty clock interval");
+    for (auto i = market.first(); i <= market.last(); ++i)
+        require(!market.at(i).has_bid() && !market.at(i).has_ask(), "Invented depth in trades-only data");
+}
+
+void check_integrity() {
+    Scratch temp;
+    Recorder sink;
+    sink.startNew(temp.file, "US.TEST");
+    Column c;
+    c.trades = {{14000,1,true}};
+    for (int i = 0; i < 301; ++i) {
+        c.timestamp_ms = opening + i*100;
+        sink.write(c);
+    }
+    sink.stop();
+    Replay reader;
+    Market market;
+    reader.open(demo);
+    reader.seek(market, 4);
+    const auto size = fs::file_size(temp.file);
+    {
+        std::fstream file(temp.file, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekg(-1, std::ios::end);
+        const auto byte = file.get();
+        file.seekp(-1, std::ios::end);
+        file.put(static_cast<char>(byte ^ 1));
+        require(file.good(), "Could not damage final block for test");
+    }
+    expect_error([&] { reader.open(temp.file); });
+    require(reader.size() == 750 && reader.position() == 4 && reader.step(market),
+            "Damaged import lost previous playback");
+    fs::resize_file(temp.file, size - 1);
+    reader.open(temp.file);
+    require(reader.size() == 300 && !reader.warning().empty(), "Partial final block was not reported");
+    reader.seek(market, 299);
+    require(market.session_volume(14000, true) == 300 && !reader.step(market),
+            "Incomplete block changed the recovered profile");
+}
+
+void check_rejected_input() {
+    Scratch temp;
+    Recorder sink;
+    sink.startNew(temp.file, "US.TEST");
+    Column c;
+    c.timestamp_ms = opening;
+    c.openBid = c.bid = 100;
+    c.bids[0] = 20;
+    c.openAsk = c.ask = 101;
+    c.asks[0] = 30;
+    c.extra_asks = {{900, 400.f}};
+    c.eventSource = EventSource::Futu;
+    sink.write(c);
+    c.timestamp_ms += 1;
+    expect_error([&] { sink.write(c); });
+    c.timestamp_ms = opening + 100;
+    c.throughNs = 500;
+    expect_error([&] { sink.write(c); });
+    c.throughNs = Column::durationNs;
+    c.bids[0] = 1.5f;
+    expect_error([&] { sink.write(c); });
+    c.bids[0] = 20;
+    // A distant level cannot change silently, even if the best quotes match.
+    c.extra_asks[0].second = 401;
+    expect_error([&] { sink.write(c); });
     sink.stop();
     Replay reader;
     reader.open(temp.file);
-    Column out;
-    require(reader.hasEvents() && reader.read_next(out) && out.prints.empty() &&
-            out.events.size()==2 && out.depthAt(21968,0)==20 && out.depthAt(21968,1)==11,
-            "Nasdaq event tape must also work without an execution ledger");
-    const std::string ledger =
-        "timestamp,price,shares,side,bid,ask,type,seq,match,frame,csv_price,symbol\n"
-        "2026-01-05 09:30:00.000000001,219.6800,9,B,219.4800,219.6800,E,5,11,2026-01-05 09:30:00.000,219.68,SOXL\n"
-        "2026-01-05 09:30:00.000000002,219.5800,25,N,219.4800,219.6800,P,6,12,2026-01-05 09:30:00.000,219.58,SOXL\n";
-    std::ofstream(temp.ledger, std::ios::binary) << ledger;
-    reader.open(temp.file);
-    require(reader.hasEvents() && reader.read_next(out) && out.prints.size()==2 &&
-            out.events[1].sequence==out.prints[1].sequence, "Did not link matching Nasdaq ledger");
-    auto mismatch = [&](std::string_view value, std::string_view replacement) {
-        auto test = ledger;
-        test.replace(test.rfind(value), value.size(), replacement);
-        std::ofstream(temp.ledger, std::ios::binary) << test;
-        reader.open(temp.file);
-        require(!reader.hasEvents() && reader.warning().find("逐事件")!=std::string::npos &&
-                reader.read_next(out) && out.prints.size()==2 && out.trades.size()==2 && out.events.empty(),
-                "Did not detect inconsistent ledger and events");
-    };
-    mismatch(",P,6,", ",P,7,");
-    mismatch(".000000002", ".000000003");
-    mismatch("219.4800", "219.4700");
-}
-
-// Optional local files exercise the real import path without requiring any
-// downloaded market data in CTest.
-void verify_print_file(const fs::path& path) {
-    Replay reader;
-    reader.open(path);
-    if (!reader.warning().empty()) throw std::runtime_error(reader.warning());
-    const bool details = fs::exists(fs::path(path).replace_extension(".events"));
-    require(reader.hasEvents() == details, "Event file discovery");
-    Column frame;
-    std::uint64_t sequence = 0;
-    std::size_t count = 0, events = 0;
-    std::int64_t lastFrame = -1;
-    while (reader.read_next(frame)) {
-        require(frame.prints.size() == frame.trades.size(), "Unverified frame");
-        require(frame.detailed() == details, "Partial event attachment");
-        for (const auto& e : frame.events) {
-            ++events;
-            if (e.tradeIndex < 0) continue;
-            const auto& print = frame.prints.at(e.tradeIndex);
-            require(e.sequence == print.sequence && e.kind == print.type && e.offsetNs == print.offsetNs,
-                    "Mismatched trade and event");
-        }
-        for (const auto& info : frame.prints) {
-            require(info.sequence > sequence, "Unexpected sequence after reading");
-            ++count;
-            sequence = info.sequence;
-            lastFrame = reader.position();
-        }
-    }
-    require(count > 0, "No verified prints");
-    Market market;
-    reader.seek(market, lastFrame);
-    const auto& prints = market.at(lastFrame).prints;
-    require(!prints.empty() && prints.back().sequence == sequence, "Seek lost execution details");
-    require(market.at(lastFrame).detailed()==details, "Seek lost event data");
-    std::cout << path.filename().string() << " verified " << count << " prints, " << events << " events.\n";
-}
-
-void check_imports() {
-    Scratch temp;
-    temp.write("\xEF\xBB\xBF"
-               "code,name,time,price,volume,turnover,ticker_direction,sequence,type,exchange\r\n"
-               "US.NVDA,\"Company, Inc\",2026-01-05 09:30:00:125,140.0100,100.0,,BUY,1,,\r\n"
-               "US.NVDA,X,2026-01-05 09:35:00:100,140.00,15,,NEUTRAL,2,,\r\n"
-               "US.NVDA,X,2026-01-06 09:30:00:100,140.02,10,,SELL,3,,");
-    Replay file;
-    file.open(temp.file);
-    require(file.size() == 3002 && !file.warning().empty(), "Overnight gap warning");
-    Market market;
-    file.seek(market, 3001);
-    require(market.timestamp_ms(0) == bm::test::TestMarket::open_ms + 100 &&
-            market.timestamp_ms(3001) == bm::test::TestMarket::open_ms + 86400100 &&
-            market.session_neutral_volume(14000) == 15 && market.at(0).trades[0].size == 100,
-            "BOM, time, fractional display of integral shares or aliases");
-    file = Replay{};
-    const std::string header = "timestamp,symbol,price,volume,direction\n";
-    const std::string first = "2026-01-05 09:31:00,ABC,140.00,20,BUY\n";
-    for (const auto* bad : {
-        "2026-01-05 09:30:00,ABC,140.00,12,B", "2026-02-29 09:32:00,ABC,140.00,12,S",
-        "2026-01-05 09:31:00,XYZ,140.00,12,B", "2026-01-05 09:32:00,ABC,140.001,12,B",
-        "2026-01-05 09:32:00,ABC,140.00,12.1,B", "2026-01-05 09:32:00,ABC,140.00,12,X",
-        "2026-01-05 09:32:00,ABC,140.00,12", "2026-01-05 09:32:00,ABC,NaN,12,B"}) {
-        temp.write(header + first + bad);
-        expect_error([&] { file.open(temp.file); }, "第 3 行");
-    }
-    temp.write("timestamp,symbol,open,high,low,close,volume\n");
-    expect_error([&] { file.open(temp.file); }, "第 1 行");
-    const std::string book = "timestamp,symbol,bids,asks,trades,end\n2026-01-05 09:31:00,ABC,";
-    for (const auto* bad : {"140:1|140:2,141:3,,OK\n", "140:1,139:2,,OK\n", "140:1,141:3,,\n",
-                           "140:1|142:2,143:4,,OK\n", "140:1,141:3,140:0:B,OK\n"}) {
-        temp.write(book + bad);
-        expect_error([&] { file.open(temp.file); }, "第 2 行");
-    }
+    Column valid;
+    require(reader.size() == 1 && reader.read_next(valid) && valid.depth(900) == 400,
+            "Rejected input changed the preceding valid interval");
 }
 } // namespace
 
-int main(int argc, char** argv) {
+int main() {
     try {
-        check_examples();
-        check_round_trip();
-        check_exclusive_recording();
-        check_long_replay();
+        check_demo();
+        check_snapshots();
+        check_paths();
+        check_long_replay(false);
+        check_long_replay(true);
         check_cancel_open();
-        check_print_audit();
         check_events();
-        check_event_print_link();
-        check_imports();
-        for (int i = 1; i < argc; ++i) verify_print_file(argv[i]);
-        std::cout << "CSV, timestamps, recording, neutral trades, long seeks and validation passed.\n";
+        check_gaps();
+        check_integrity();
+        check_rejected_input();
+        std::cout << "DDR recording, replay, event order, long seeks and validation passed.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

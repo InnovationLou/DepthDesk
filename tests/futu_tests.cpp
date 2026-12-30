@@ -173,7 +173,7 @@ void test() {
             previous = c.timestamp_ms;
             check(c.bid == 9900 && c.ask == 9901 && c.depth(9900) == 250 &&
                   c.depth(9901) == 6 && c.depth(9400) == 400, "visible or sparse price wrong");
-            check(c.eventSource == bm::EventSource::Futu && c.prints.empty(), "missing or incorrect event source");
+            check(c.eventSource == bm::EventSource::Futu, "missing or incorrect event source");
             check(c.openBid == (n ? 9900 : 0) && c.openAsk == (n ? 9901 : 0), "lost opening book");
             int batchNs = -1;
             for (const auto& e : c.events) {
@@ -195,6 +195,39 @@ void test() {
         }
         check(n >= 2 && buys == 23 && sells == 14 && neutral == 12 && prints == 4 && books == 1,
               "bad direction, deduplication or stale print");
+    }
+    {
+        // A push can land just before a wall-clock boundary. Retry with a
+        // fresh push if that interval closed before this thread got to poll.
+        Socket peer{connectFeed(feed)};
+        subscribe(peer.fd);
+        const auto payload = packet(3011, 0, R"({"retType":0,"s2c":{"security":{"market":11,"code":"NVDA"},
+          "tickerList":[{"dir":1,"volume":"9","price":100}]}})");
+        bm::Column c;
+        std::int64_t previewStamp = -1;
+        int closed = 0, sent = 0;
+        while (previewStamp < 0 && sent < 8) {
+            sendAll(peer.fd, payload);
+            ++sent;
+            const auto deadline = std::chrono::steady_clock::now() + 2s;
+            while (!feed.pop(c, true)) {
+                check(std::chrono::steady_clock::now() < deadline, "No live preview or closing interval");
+                std::this_thread::sleep_for(1ms);
+            }
+            check(c.events.size() == 1 && c.trades.size() == 1, "Incomplete live push");
+            if (c.throughNs < bm::Column::durationNs) {
+                previewStamp = c.timestamp_ms;
+                check(c.throughNs > c.events.back().offsetNs, "Live prefix has the wrong clock position");
+            } else ++closed;
+        }
+        check(previewStamp >= 0, "Live previews stalled until the next checkpoint");
+        feed.stop();
+        while (feed.pop(c)) {
+            check(c.timestamp_ms == previewStamp && c.throughNs == bm::Column::durationNs &&
+                  c.events.size() == 1 && c.trades.front().size == 9, "Preview consumed or altered the close");
+            ++closed;
+        }
+        check(closed == sent && !feed.pop(c, true), "Stopping lost a prefix or left a stale preview");
     }
     {
         // Several complete snapshots, a side flip, and a trade all arrive in
@@ -224,13 +257,12 @@ void test() {
             fs::path root;
             ~Cleanup() {
                 std::error_code ec;
-                fs::remove(root / "feed.events", ec);
-                fs::remove(root / "feed.csv", ec);
+                fs::remove(root / "feed.ddr", ec);
                 fs::remove(root, ec);
             }
         } cleanup{root};
         bm::Recorder recorder;
-        recorder.start(root / "feed.csv", "US.NVDA");
+        recorder.startNew(root / "feed.ddr", "US.NVDA");
         std::vector<bm::BookEvent> observed;
         while (feed.pop(c)) {
             check(c.eventSource == bm::EventSource::Futu && c.openBid == bid && c.openAsk == ask,
@@ -257,7 +289,7 @@ void test() {
         check(index == 5, "final book-only pushes discarded");
         recorder.stop();
         bm::Replay replay;
-        replay.open(root / "feed.csv");
+        replay.open(root / "feed.ddr");
         check(replay.hasEvents() && replay.warning().empty(), "rejected recorded OpenD data");
         std::size_t i = 0;
         while (replay.read_next(c)) {

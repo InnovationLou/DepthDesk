@@ -29,7 +29,7 @@ int main() try {
     check(!bm::loadFolders(file).autoRecord);
     bm::writeFolderPreferences({dir / L"新录制", dir / L"回放", true}, file);
     check(bm::loadFolders(file).autoRecord && !fs::exists(dir / L"新录制"));
-    const bm::Folders split{dir / L"实录 01", dir / L"行情" / L"自备 CSV"};
+    const bm::Folders split{dir / L"实录 01", dir / L"行情" / L"自备 DDR"};
     bm::saveFolders(split, file);
     const auto restored = bm::loadFolders(file);
     check(!restored.autoRecord && restored.recording == split.recording && restored.replay == split.replay);

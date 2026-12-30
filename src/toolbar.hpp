@@ -27,6 +27,35 @@ struct PriceMenu {
     }
 };
 
+struct TimingMenu {
+    static constexpr std::array intervals{0, 1, 5, 10, 25, 50, 100, 500, 1000};
+    static constexpr std::array rates{10, 20, 40, 60, 120};
+    static constexpr int split = static_cast<int>(intervals.size());
+    static constexpr int count = split + static_cast<int>(rates.size());
+    static constexpr int defaultFps = 40;
+
+    static bool enabled(const Workspace& app, int i) {
+        return i >= 0 && i < count && (i >= split || intervals[i] >= Market::interval_ms || app.eventData());
+    }
+    static int selected(const Workspace& app, int fps, bool rate) {
+        if (rate) return split + static_cast<int>(std::find(rates.begin(),rates.end(),fps) - rates.begin());
+        return static_cast<int>(std::find(intervals.begin(),intervals.end(),app.heatInterval()) - intervals.begin());
+    }
+    static D2D1_RECT_F item(const Layout& layout, int i) {
+        const bool rate = i >= split;
+        const float x = layout.bounds.right - (rate ? 137 : 265);
+        const float y = layout.bounds.bottom - 8 - (split - (rate ? i - split : i)) * 27.f;
+        return {x,y,x+122,y+26};
+    }
+    static int hit(const Layout& layout, float x, float y) {
+        for (int i = 0; i < count; ++i) {
+            const auto b = item(layout,i);
+            if (x >= b.left && x < b.right && y >= b.top && y < b.bottom) return i;
+        }
+        return -1;
+    }
+};
+
 struct Toolbar {
     template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
     enum Font { Label, Symbol, Number, Hint, TabTitle, Count };
@@ -35,6 +64,7 @@ struct Toolbar {
     Ptr<IDWriteTextFormat> fonts[Count];
     Ptr<ID2D1SolidColorBrush> brush;
     ID2D1RenderTarget* rt = nullptr;
+    int fps = TimingMenu::defaultFps;
 
     HRESULT init(IDWriteFactory* write) {
         const wchar_t* faces[] = {L"Microsoft YaHei UI", L"Segoe UI", L"Consolas", L"Microsoft YaHei UI", L"Segoe UI"};
@@ -98,6 +128,40 @@ struct Toolbar {
                 line(x-14,y+3,x-8,y-4,blue,1.7f);
             }
         }
+    }
+
+    void timing(const Workspace& app, bool hot) {
+        const auto button = app.layout.buttons[Timing];
+        const auto interval = app.heatInterval();
+        const auto value = interval ? std::to_wstring(interval) + L" ms" : std::wstring(L"逐事件");
+        box(button, hot || app.timingMenuOpen ? 0x294763 : 0x1b354e, 4);
+        label((L"热图 " + value + L"  ·  " + std::to_wstring(fps) + L" FPS   ▴").c_str(), button, blue, Hint);
+        if (!app.timingMenuOpen) return;
+        const auto a = TimingMenu::item(app.layout,0), b = TimingMenu::item(app.layout,TimingMenu::split);
+        const float bottom = app.layout.bounds.bottom - 3;
+        box({a.left-7,a.top-34,b.right+7,bottom},0x415974,5);
+        box({a.left-6,a.top-33,b.right+6,bottom-1},0x111c2a,4);
+        label(L"热图时间粒度",{a.left,a.top-32,a.right,a.top},muted,Hint);
+        label(L"目标刷新率",{b.left,b.top-32,b.right,b.top},muted,Hint);
+        const int heat = TimingMenu::selected(app,fps,false), rate = TimingMenu::selected(app,fps,true);
+        for (int i = 0; i < TimingMenu::count; ++i) {
+            const auto r = TimingMenu::item(app.layout, i);
+            const bool enabled = TimingMenu::enabled(app,i), on = i == heat || i == rate;
+            const bool hover = enabled && app.timingMenuSelection == i;
+            if (on || hover) box(r, hover ? 0x294763 : 0x19344d, 3);
+            if (on) box({r.left+4,r.top+6,r.left+7,r.bottom-6},blue,1);
+            const auto caption = i >= TimingMenu::split ?
+                std::to_wstring(TimingMenu::rates[i - TimingMenu::split]) + L" FPS" :
+                i ? std::to_wstring(TimingMenu::intervals[i]) + L" ms" : std::wstring(L"逐事件");
+            label(caption.c_str(), r, !enabled ? 0x60738a : on ? blue : text);
+        }
+        const auto note = [&](int n, const wchar_t* s) {
+            const float y = bottom - 86 + 21.f*n;
+            label(s,{b.left,y,b.right,y+21},muted,Hint);
+        };
+        note(0, app.eventData() ? L"每段取末次盘口" : L"快照最细 100 ms");
+        note(1, L"仅改变显示");
+        note(2, L"不影响录制与单步");
     }
 
     void icon(Action id, float x, unsigned c, bool paused) {
@@ -346,8 +410,7 @@ struct Toolbar {
             };
             // TabStrip owns the hint area from x=408 when hovering over a tab.
             const double ms = app.width()/v.step * Market::interval_ms;
-            const wchar_t* timing = book->eventSource == EventSource::Nasdaq ? L"Nasdaq 逐事件" :
-                 book->eventSource == EventSource::Futu ? L"富途接收顺序" : L"100 ms 快照";
+            const wchar_t* timing = book->detailed() ? L"富途接收顺序" : L"100 ms 快照";
             const double unit = ms >= 3600000 ? 3600000. : ms >= 60000 ? 60000. :
                                 ms >= 1000 ? 1000. : ms >= 1 ? 1. : .001;
             const auto* name = ms >= 3600000 ? L"小时" : ms >= 60000 ? L"分钟" :
@@ -359,12 +422,16 @@ struct Toolbar {
         const wchar_t* axisTip = w < 985 ?
             L"价格轴拖动/滚轮缩放   Shift+拖动纵移   右击选模式   双击/A 自适应" :
             L"价格轴拖动或滚轮缩放     Shift+拖动纵移     右击选择模式     双击价格轴或按 A 恢复自适应";
-        const wchar_t* tip = !book || w < 985 ? L"滚轮缩放     拖动平移     空格暂停     Home 回到最新" :
-            w < 1160 ? L"滚轮缩放时间     拖动平移     右击价格轴选模式     A 自适应     空格暂停     Home 回到最新" :
+        const wchar_t* tip = book && w < 985 ? L"滚轮缩放    拖动平移    空格暂停" :
+            !book || w < 1160 ? L"滚轮缩放     拖动平移     空格暂停     Home 回到最新" :
+            w < 1340 ? L"滚轮缩放时间     拖动平移     右击价格轴选模式     A 自适应     空格暂停     Home 回到最新" :
             L"滚轮缩放时间     拖动平移     价格轴拖动或滚轮缩放     Shift+拖动纵移     右击选模式     双击轴或 A 自适应     空格暂停";
         if (app.saveFailed) tip = app.recordMessage.c_str();
         else if (app.error || app.loading) tip = app.notice.c_str();
+        else if (book && app.timingMenuOpen) tip = L"方向键选择    Enter 确认    Esc 取消";
+        else if (book && (hovered == Timing || hovered == Heat)) tip = L"H 或右击热力图调整粒度和刷新率";
         else if (book && app.priceMenuOpen) tip = L"↑ ↓ 选择价格轴模式     Enter 确认     Esc 取消";
+        else if (hovered == OneStep) tip = L"逗号 , 后退    句号 . 前进";
         else if (book && hovered == Trades)
             tip = v.individual ? L"左击隐藏或显示气泡     右击或按 V 恢复同价合并" :
                                  L"左击隐藏或显示气泡     右击或按 V 逐笔核对成交";
@@ -382,10 +449,9 @@ struct Toolbar {
         else if (hovered == Connect) {
             swprintf_s(buffer, L"%s US.%s   ·   127.0.0.1:%u", app.connected ? L"断开" : L"连接", app.futuCode.c_str(), app.port);
             tip = buffer;
-        } else if (hovered == Record) tip = app.recording ? L"停止录制并保存 CSV" : L"从当前帧开始录制 CSV";
-        else if (hovered == OpenFileAction) tip = L"Ctrl+O 打开录制或导入自己的 CSV 行情";
+        } else if (hovered == Record) tip = app.recording ? L"停止并保存 .ddr 录制" : L"从当前帧开始录制 .ddr 文件";
+        else if (hovered == OpenFileAction) tip = L"Ctrl+O 打开 .ddr 录制文件";
         else if (hovered == Pause && app.source == Source::Futu) tip = L"暂停画面期间仍接收行情并继续录制";
-        else if (hovered == OneStep && app.eventData()) tip = L"前进到下一条盘口或成交事件     快捷键 .";
         else if (v.crosshair && app.eventData()) tip = L"Z 放大事件     Ctrl+Z 返回     V 逐笔     Tab 切换重叠成交     空格暂停";
         else if (replay && (hovered == Seek || app.drag == Drag::Seek)) tip = L"单击或拖动跳转     松开定位到所选帧";
         else if (hovered == Filter || app.drag == Drag::Filter) {
@@ -409,8 +475,9 @@ struct Toolbar {
             tip = v.individual ? L"逐笔核对     Tab 切换重叠成交     V 恢复合并     空格暂停" :
                                  L"悬停查看成交     V 逐笔核对     Tab 切换重叠气泡     空格暂停";
         }
-        label(tip, {book ? 409.f : 96.f,sy,w-15,sy+27}, hoverCount > 1 ? blue : muted,
+        label(tip, {book ? 409.f : 96.f,sy,book ? l.buttons[Timing].left-8 : w-15,sy+27}, hoverCount > 1 ? blue : muted,
               Hint, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        if (book) timing(app, hovered == Timing);
         if (book && app.priceMenuOpen) priceMenu(app);
         return S_OK;
     }

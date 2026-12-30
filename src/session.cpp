@@ -19,6 +19,14 @@ using namespace std::chrono_literals;
 
 namespace {
 using Snapshot = std::shared_ptr<const Column>;
+constexpr int findPreviousEvent = -2;
+
+// Return the nearest nonempty interval, or the index just before this
+// retained history. The reader can then fetch the preceding window.
+std::int64_t priorActiveFrame(const Market& market, std::int64_t frame) {
+    while (frame >= market.first() && market.at(frame).events.empty()) --frame;
+    return frame;
+}
 
 std::string feedName(const std::wstring& code) {
     std::string result = "US.";
@@ -31,7 +39,7 @@ fs::path autoFile(const fs::path& directory, const std::wstring& code) {
     SYSTEMTIME now{};
     GetLocalTime(&now);
     wchar_t suffix[96]{};
-    swprintf_s(suffix, L"-AUTO-%04u%02u%02u-%02u%02u%02u-%03u-%lu-%u.csv",
+    swprintf_s(suffix, L"-AUTO-%04u%02u%02u-%02u%02u%02u-%03u-%lu-%u.ddr",
                now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond,
                now.wMilliseconds, GetCurrentProcessId(), ++serial);
     return directory / (L"FUTU-" + code + suffix);
@@ -157,27 +165,26 @@ public:
         finish();
         if (result_.valid()) result_.wait();
     }
-    void begin(fs::path file, std::string symbol, std::vector<Snapshot> cached) {
+    void begin(fs::path file, std::string symbol, bool automatic, std::vector<Snapshot> cached) {
         queue_.clear();
         pending_ = 0;
         closed_ = false;
-        result_ = std::async(std::launch::async, [this, file, symbol, cached = std::move(cached)]() mutable {
+        result_ = std::async(std::launch::async, [this, file, symbol, automatic, cached = std::move(cached)]() mutable {
             Recorder sink;
-            if (cached.empty()) {
-                sink.start(file, symbol);
-            } else {
-                // Pinned history predates every item in the live queue and
-                // does not consume its 1024 slots. Release each frame as written.
+            if (automatic) {
                 std::error_code ec;
                 fs::create_directories(file.parent_path(), ec);
                 if (ec) throw std::runtime_error("无法创建自动录制目录，请检查目录设置和写入权限");
-                sink.startNew(file, symbol);
-                auto prefix = std::move(cached);
-                for (auto& column : prefix) {
-                    sink.write(*column);
-                    column.reset();
-                }
             }
+            // Both manual and automatic recordings use exclusive create.
+            sink.startNew(file, symbol);
+            // Pinned history predates every item in the live queue and
+            // does not consume its 1024 slots. Release each frame as written.
+            for (auto& column : cached) {
+                sink.write(*column);
+                column.reset();
+            }
+            std::vector<Snapshot>().swap(cached);
             std::deque<Snapshot> batch;
             for (;;) {
                 std::unique_lock lock(mutex_);
@@ -247,7 +254,7 @@ void Session::change(Source next) {
     source = next;
     autoPending_ = autoRecordEnabled();
     currentFull_.reset();
-    seekThrough_ = -1;
+    seekThrough_ = seekEvents_ = -1;
     connected = loading = error = paused = stepPending_ = false;
     if (!saving) { recordMessage.clear(); saveFailed = false; }
     notice.clear();
@@ -281,29 +288,35 @@ void Session::connect(const std::wstring& code, unsigned short portNumber) {
 
 void Session::publish(Snapshot column) {
     const bool first = !hasData();
-    // Both FutuFeed::publish and Replay::read_next validate on their worker
-    // thread. Commit still checks timestamps against this session's history.
-    market.commit(std::move(column));
+    // Each live prefix replaces its predecessor, including when the worker
+    // seals the interval. Only that final version may enter the writer.
+    if (livePreview()) market.revise(std::move(column));
+    else market.commit(std::move(column));
     if (first) latest(false);
-    if (recording) capture();
+    if (recording && !livePreview()) capture(market.latest_snapshot());
     else if (autoPending_ && connected && (!saveFailed || saveFailureReported_)) startPendingRecording();
     onData();
 }
 
-bool Session::drainFeed(int limit) {
+bool Session::livePreview() const {
+    return source == Source::Futu && hasData() && market.latest_snapshot()->throughNs < Column::durationNs;
+}
+
+bool Session::drainFeed(int limit, bool includePreview) {
     Column column;
     int count = 0;
-    while ((limit < 0 || count < limit) && feed_.pop(column)) {
+    while ((limit < 0 || count < limit) && feed_.pop(column, includePreview)) {
         publish(std::make_shared<const Column>(std::move(column)));
         ++count;
+        if (livePreview()) break;
     }
     return count != 0;
 }
 
-void Session::capture() {
+void Session::capture(Snapshot column) {
     if (!recording) return;
     try {
-        files_->writer.push(market.latest_snapshot());
+        files_->writer.push(column);
         ++recordCount_;
     } catch (const std::exception& e) {
         finishWriter();
@@ -349,13 +362,13 @@ void Session::record(const fs::path& path) {
 }
 
 void Session::beginRecording(const fs::path& path, bool automatic) {
-    // The UI thread alone commits market frames. Copy only immutable handles
-    // through the current head, then enqueue strictly later frames in publish().
+    // Pin only completed intervals. A displayed live prefix will be submitted
+    // exactly once when the producer closes it or the recording is stopped.
     std::vector<Snapshot> cached;
-    if (automatic) cached.assign(market.history_.begin(), market.history_.end());
+    if (automatic) cached.assign(market.history_.begin(), market.history_.end() - int(livePreview()));
     files_->recorded = path;
     const auto count = static_cast<std::int64_t>(cached.size());
-    files_->writer.begin(path, feedName(symbol), std::move(cached));
+    files_->writer.begin(path, feedName(symbol), automatic, std::move(cached));
     automatic_ = automatic;
     autoPending_ = false;
     recording = true;
@@ -363,7 +376,7 @@ void Session::beginRecording(const fs::path& path, bool automatic) {
     saveFailed = false;
     recordMessage.clear();
     recordCount_ = count;
-    if (!automatic) capture();
+    if (!automatic && !livePreview()) capture(market.latest_snapshot());
 }
 
 void Session::setAutoRecord(const fs::path& directory) {
@@ -396,9 +409,14 @@ void Session::startPendingRecording() {
 
 void Session::stopRecording() {
     if (!recording) return;
-    // Include completed OpenD intervals which are still waiting for the next
-    // UI timer tick. disconnect() additionally flushes the partial interval.
+    // Capture up to the stop request even between UI refreshes. Seal a private
+    // copy so later pushes can still extend the live view in the same interval.
     if (connected) drainFeed(-1);
+    if (recording && livePreview()) {
+        auto final = std::make_shared<Column>(*market.latest_snapshot());
+        final->throughNs = Column::durationNs;
+        capture(std::move(final));
+    }
     finishWriter();
 }
 
@@ -429,7 +447,7 @@ void Session::seekTo(std::int64_t index, bool resume) {
     if (!enabled(Seek)) return;
     paused = !resume;
     stepPending_ = false;
-    seekThrough_ = -1;
+    seekThrough_ = seekEvents_ = -1;
     loading = true;
     const auto target = std::clamp<std::int64_t>(index, 0, total - 1);
     seekFraction = static_cast<double>(target) / std::max<std::int64_t>(1, total - 1);
@@ -471,6 +489,45 @@ void Session::singleStep() {
     stepPending_ = true;
     elapsed_ = 0;
     play(0);
+}
+
+void Session::showEventPrefix(int count) {
+    if (!currentFull_) currentFull_ = market.latest_snapshot();
+    const auto& full = *currentFull_;
+    const int through = count ? full.events.at(count - 1).offsetNs + 1 : 1;
+    market.revise(std::make_shared<const Column>(full.prefix(count, through)));
+    if (through == Column::durationNs && count == static_cast<int>(full.events.size()))
+        currentFull_.reset();
+}
+
+void Session::previousEvent() {
+    if (!enabled(OneStep)) return;
+    paused = true;
+    stepPending_ = false;
+    elapsed_ = 0;
+    const bool detached = !follow && view.right < market.head();
+    auto frame = detached ? static_cast<std::int64_t>(std::ceil(view.right)) : market.last();
+    if (!eventData()) {
+        seekTo(frame - 1);
+        return;
+    }
+    // A prefix length, unlike a timestamp, distinguishes simultaneous pushes.
+    const auto& shown = market.at(frame);
+    const auto visible = detached ? shown.before(view.right + 1. - frame) : shown.events.size();
+    int count = std::max(0, static_cast<int>(visible) - 1);
+    if (!count && frame > 0) {
+        frame = priorActiveFrame(market, frame - 1);
+        if (frame >= market.first()) count = static_cast<int>(market.at(frame).events.size());
+        else if (frame >= 0) count = findPreviousEvent;
+        else frame = 0;
+    }
+    if (frame != market.last()) {
+        seekTo(frame);
+        seekEvents_ = count;
+        return;
+    }
+    showEventPrefix(count);
+    latest(false);
 }
 
 bool Session::playEvents(double ms) {
@@ -534,16 +591,31 @@ bool Session::play(double ms) {
         if (!reader.ready) return false;
         auto model = std::move(reader.ready);
         lock.unlock();
+        if (seekEvents_ == findPreviousEvent) {
+            const auto& window = model->market;
+            const auto frame = priorActiveFrame(window, window.last());
+            if (frame >= window.first()) seekEvents_ = static_cast<int>(window.at(frame).events.size());
+            else if (frame < 0) seekEvents_ = 0;
+            // Keep the old view until the chosen checkpoint and its session
+            // totals are ready, even across a long gap with no pushes.
+            const auto target = std::max<std::int64_t>(frame, 0);
+            if (target != window.last()) {
+                reader.request({}, target);
+                return false;
+            }
+        }
         const bool initial = total == 0;
         market = std::move(model->market);
         currentFull_.reset();
         if (seekThrough_ < 0 && !paused && market.last() == 0) seekThrough_ = 0;
-        if (eventData() && seekThrough_ >= 0 && seekThrough_ < Column::durationNs) {
+        if (eventData() && seekEvents_ >= 0) {
+            showEventPrefix(seekEvents_);
+        } else if (eventData() && seekThrough_ >= 0 && seekThrough_ < Column::durationNs) {
             currentFull_ = market.latest_snapshot();
             const auto n = currentFull_->eventCount(seekThrough_ - 1);
             market.revise(std::make_shared<const Column>(currentFull_->prefix(n, std::max(1, seekThrough_))));
         }
-        seekThrough_ = -1;
+        seekThrough_ = seekEvents_ = -1;
         symbol = std::move(model->symbol);
         if (symbol.starts_with(L"US.")) symbol.erase(0, 3);
         total = model->total;
@@ -621,7 +693,7 @@ bool Session::tick(double ms, bool visible) {
     if (!connected) return dirty;
     const bool first = !hasData();
     const bool wasRecording = recording;
-    if (drainFeed(128) && (visible || first || recording != wasRecording)) dirty = true;
+    if (drainFeed(128, visible || first) && (visible || first || recording != wasRecording)) dirty = true;
     auto status = feed_.status();
     if (status.state == FutuState::Error || status.state == FutuState::Idle) {
         disconnect();
@@ -644,9 +716,19 @@ void Session::shutdown() {
 }
 
 bool Session::selfTest() {
-    wchar_t dir[MAX_PATH]{}, name[MAX_PATH]{};
-    if (!GetTempPath(MAX_PATH, dir) || !GetTempFileName(dir, L"ddt", 0, name)) return false;
-    struct Cleanup { const wchar_t* path; ~Cleanup() { DeleteFile(path); } } cleanup{name};
+    const auto dir = fs::temp_directory_path() / (L"DepthDesk-session-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    if (!fs::create_directory(dir)) return false;
+    const auto name = dir / "nvda.ddr", second = dir / "aapl.ddr";
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            fs::remove(dir / "nvda.ddr", ec);
+            fs::remove(dir / "aapl.ddr", ec);
+            fs::remove(dir, ec);
+        }
+    } cleanup{dir};
     Session s;
     s.symbol = L"NVDA";
     Column c;
@@ -709,7 +791,7 @@ bool Session::selfTest() {
     c.timestamp_ms = first;
     send();
     s.connected = true;
-    s.record(name);
+    s.record(second);
     for (int i = 0; i < 50; ++i) {
         c.timestamp_ms += Market::interval_ms;
         send();
@@ -717,7 +799,7 @@ bool Session::selfTest() {
     s.shutdown();
     s.change(Source::Futu);
     if (!wait([&]{return !s.saving;}) || s.saveFailed) return false;
-    s.openReplay(name, true);
+    s.openReplay(second, true);
     if (!wait([&]{return !s.loading;})) return false;
     return s.symbol == L"AAPL" && s.total == 51 && s.market.at(50).bid == c.bid &&
            s.market.timestamp_ms(50) == c.timestamp_ms;

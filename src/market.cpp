@@ -11,7 +11,7 @@ namespace {
 
 std::size_t snapshotBytes(const Column& c) {
     return sizeof(Column) + sizeof(std::shared_ptr<const Column>) +
-           c.trades.capacity() * sizeof(Trade) + c.prints.capacity() * sizeof(PrintInfo) +
+           c.trades.capacity() * sizeof(Trade) +
            c.events.capacity() * sizeof(BookEvent) + c.changes.capacity() * sizeof(DepthChange) +
            (c.extra_bids.capacity() + c.extra_asks.capacity()) * sizeof(Column::Sparse::value_type);
 }
@@ -42,7 +42,6 @@ Column Column::prefix(std::size_t count, int until) const {
     out.gap_center = gap_center;
     const auto n = tradeCount(count);
     out.trades.assign(trades.begin(), trades.begin() + n);
-    if (!prints.empty()) out.prints.assign(prints.begin(), prints.begin() + n);
     out.events.assign(events.begin(), events.begin() + count);
     out.changes.assign(changes.begin(), changes.begin() + changeEnd(count));
     const auto restore = [&](bool buy, int best, auto& dense, auto& far) {
@@ -85,6 +84,8 @@ Column Column::prefix(std::size_t count, int until) const {
 }
 
 void Market::validate(const Column& column) {
+    if (column.eventSource != EventSource::None && column.eventSource != EventSource::Futu)
+        throw std::invalid_argument("Unsupported event source");
     if (column.detailed()) {
         if (column.events.size() > Column::max_events || column.changes.size() > Column::max_changes)
             throw std::invalid_argument("Too many intraframe updates");
@@ -114,8 +115,6 @@ void Market::validate(const Column& column) {
     } else if (!column.events.empty() || !column.changes.empty()) {
         throw std::invalid_argument("Missing event source");
     }
-    if (!column.prints.empty() && column.prints.size() != column.trades.size())
-        throw std::invalid_argument("Misaligned execution ledger");
     auto invalid = [](float q) { return !std::isfinite(q) || q < 0 || q > 16777216 || std::floor(q) != q; };
     auto check_side = [&](int best, const auto& levels, const Column::Sparse& extra, int sign) {
         if (best < 0 || best > 1000000000 || (levels.front() == 0) != (best == 0) ||
@@ -229,6 +228,18 @@ const std::shared_ptr<const Column>& Market::latest_snapshot() const {
 void Market::revise(std::shared_ptr<const Column> column) {
     if (history_.empty() || column->timestamp_ms != timestamp_ms(last()))
         throw std::invalid_argument("Can only revise the latest interval");
+    // Retire the previous prefix from the live chart's time index as well as
+    // the totals. commit() will repopulate the suffix from the replacement.
+    if (!timeline_.empty()) {
+        auto& block = timeline_.back();
+        if (last() % blockSize == 0) {
+            historyBytes_ -= block.bytes();
+            timeline_.pop_back();
+        } else {
+            while (!block.quotes.empty() && block.quotes.back().frame == last()) block.quotes.pop_back();
+            while (!block.prints.empty() && block.prints.back().frame == last()) block.prints.pop_back();
+        }
+    }
     // A replacement also undoes the original contribution to session totals.
     for (const auto& t : at(last()).trades) {
         if (t.neutral) session_neutral_[t.price] -= t.size;

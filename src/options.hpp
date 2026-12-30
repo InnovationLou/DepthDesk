@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dialogs.hpp"
+#include "recording.hpp"
 #include <filesystem>
 #include <string_view>
 #include <vector>
@@ -15,7 +16,7 @@ struct Options {
     ReplayWindow inspect;
     DialogKind panel = DialogKind::None;
     int x = -1, y = -1, cycle = 0;
-    bool smoke = false, persist = true, flat = false, empty = false;
+    bool smoke = false, persist = true, flat = false, empty = false, timing = false;
 
     bool offline() const { return smoke || !snapshot.empty(); }
 
@@ -34,9 +35,10 @@ struct Options {
             else if (flag == L"--no-persist") persist = false;
             else if (flag == L"--smoke-test") smoke = true;
             else if (flag == L"--replay") {
-                if (++i >= argc || !*argv[i]) return false;
+                if (++i >= argc || !recording::isRecordingPath(argv[i])) return false;
                 replay.emplace_back(argv[i]);
             }
+            else if (flag == L"--timing") timing = true;
             else if (flag == L"--2d") flat = true;
             else if (flag == L"--focus-ns" && i+1 < argc) {
                 if (!number(argv[++i], 0, Column::durationNs-1, inspect.focusNs)) return false;
@@ -65,6 +67,7 @@ struct Options {
                 else return false;
             }
         }
+        if (timing && (snapshot.empty() || replay.empty() || panel != DialogKind::None)) return false;
         if (offline()) persist = false;
         if (smoke && (!snapshot.empty() || !replay.empty() || flat)) return false;
         if (empty && !replay.empty()) return false;

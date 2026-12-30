@@ -42,7 +42,7 @@ struct Scratch {
         for (int i = 0; i < streamCount; ++i) fs::remove(file(i), error);
         fs::remove(dir, error);
     }
-    fs::path file(int i) const { return dir / ("record_" + std::to_string(i) + ".csv"); }
+    fs::path file(int i) const { return dir / ("record_" + std::to_string(i) + ".ddr"); }
 };
 
 // Exactly 192 levels on each side, of which 64 are sparse. Supply complete
@@ -101,7 +101,7 @@ void FutuFeed::stop() {
         s->running = false;
     }
 }
-bool FutuFeed::pop(Column& out) {
+bool FutuFeed::pop(Column& out, bool) {
     auto& s = *impl_->stream;
     std::lock_guard lock(s.gate);
     if (s.data.empty()) return false;
@@ -240,10 +240,10 @@ void playback(const Scratch& scratch) {
 
 int main() {
     try {
-        const Scratch scratch;
         std::cout << std::fixed << std::setprecision(3)
                   << "Caller tick only. Drawing, source generation and final disk flush excluded.\n";
         for (int run = 0; run < 5; ++run) {
+            const Scratch scratch;
             std::cout << "round=" << run << '\n';
             exercise("idle8", 8, 3000, 0, false);
             exercise("live8", 8, 1700, 1, false);

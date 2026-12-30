@@ -54,7 +54,7 @@ int wmain(int argc, wchar_t** argv) try {
     };
     wait([&]{return tabs.at(0).market.last() >= 5 && tabs.at(1).market.last() >= 5;});
     std::cout << (restore ? "Restored" : "Created") << " USD tabs NVDA, AAPL, active=AAPL, two feeds ticking\n";
-    const fs::path recordings[]{folders.recording / "NVDA.csv", folders.recording / "AAPL.csv"};
+    const fs::path recordings[]{folders.recording / "NVDA.ddr", folders.recording / "AAPL.ddr"};
     if (!restore) {
         for (int i = 0; i < 2; ++i) {
             tabs.switchTo(i);

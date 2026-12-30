@@ -65,7 +65,10 @@ public:
 
     void start(std::string symbol = "US.NVDA", unsigned short port = 11111);
     void stop();
-    [[nodiscard]] bool pop(Column& out);
+    // Closed intervals are returned in order. Once caught up, the UI can
+    // request the newest unpublished prefix (throughNs < durationNs). This
+    // does not consume the final interval or enqueue every intermediate book.
+    [[nodiscard]] bool pop(Column& out, bool includePreview = false);
     [[nodiscard]] FutuStatus status() const;
 
 private:

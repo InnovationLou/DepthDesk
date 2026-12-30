@@ -9,7 +9,7 @@ class EventHeat {
         const Column* first;
         const Column* last;
         Seq from, to;
-        int through;
+        int through, intervalMs;
         std::size_t events;
         int low, high, shift, left, right;
         double end, step;
@@ -50,7 +50,7 @@ class EventHeat {
         }
     }
 
-    void raster(const Key& k, const HeatPalette& palette, int w, int h) {
+    void raster(const Frame& f, const Key& k, const HeatPalette& palette, int w, int h) {
         pixels_.resize(static_cast<std::size_t>(w) * h);
         levels_.resize(k.high - k.low + 1);
         const Color blank = palette(0);
@@ -95,7 +95,7 @@ class EventHeat {
                 }
                 break;
             }
-            const Seq index = k.from + t / duration;
+            const auto [index, ns] = f.heatSample(k.from + t / duration, static_cast<int>(t % duration));
             const auto& c = k.market->at(index);
             const bool fresh = index != current;
             if (fresh) {
@@ -104,9 +104,8 @@ class EventHeat {
                 events = c.events.size();
                 changes = static_cast<int>(c.changes.size());
             }
-            // Rewind only events strictly later than the pixel centre. Equal
+            // Rewind only events strictly later than the sample time. Equal
             // timestamps retain their final book, including side switches.
-            const int ns = static_cast<int>(t % duration);
             while (events && c.events[events - 1].offsetNs > ns) --events;
             const int stop = c.changeEnd(events);
             while (changes > stop) {
@@ -136,10 +135,10 @@ public:
             static_cast<Seq>(w) * h > 32 * 1024 * 1024) return false;
         const auto& tail = f.market.at(f.last);
         const Key next{target, &f.market, &f.market.at(f.first), &tail, f.first, f.last,
-                       tail.throughNs, tail.events.size(), low, high, shift, left, right,
+                       tail.throughNs, f.v.heatIntervalMs, tail.events.size(), low, high, shift, left, right,
                        f.v.right, f.v.step, f.plot.right, dpi, palette.scale, palette.threshold};
         if (!bitmap_ || key_ != next) {
-            raster(next, palette, w, h);
+            raster(f, next, palette, w, h);
             const auto size = D2D1::SizeU(static_cast<UINT>(w), static_cast<UINT>(h));
             const auto old = bitmap_ ? bitmap_->GetPixelSize() : D2D1::SizeU();
             if (key_.target != target || old.width != size.width || old.height != size.height) {

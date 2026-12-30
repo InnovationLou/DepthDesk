@@ -10,8 +10,9 @@ __pycache__/
 /data/
 /docs/需求与验收.md
 *.events
+*.ddr
 *.csv
-!/tests/fixtures/*.csv
+!/tests/fixtures/NVDA-demo.ddr
 *.log
 subscriptions.txt
 folders.txt

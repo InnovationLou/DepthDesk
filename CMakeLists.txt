@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(DepthDesk VERSION 0.7.3 LANGUAGES CXX)
+project(DepthDesk VERSION 0.9.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -9,7 +9,18 @@ if(MSVC)
     add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/utf-8>")
 endif()
 
-add_library(market STATIC src/market.cpp src/replay.cpp)
+# Upstream single-file Zstd is compiled into the recorder on both platforms.
+# No separate DLL, system package or build-time download.
+find_package(Threads REQUIRED)
+add_library(depth_zstd STATIC third_party/zstd/zstd.c)
+target_include_directories(depth_zstd SYSTEM PUBLIC third_party/zstd)
+target_link_libraries(depth_zstd PRIVATE Threads::Threads)
+if(MSVC)
+    target_compile_options(depth_zstd PRIVATE /W0)
+endif()
+
+add_library(market STATIC src/market.cpp src/replay.cpp src/recording.cpp)
+target_link_libraries(market PRIVATE depth_zstd)
 target_include_directories(market PUBLIC src)
 
 if(WIN32)
@@ -18,7 +29,7 @@ if(WIN32)
     target_compile_definitions(futu PRIVATE UNICODE _UNICODE NOMINMAX
         WIN32_LEAN_AND_MEAN WINVER=0x0A00 _WIN32_WINNT=0x0A00)
     target_link_libraries(futu PUBLIC market ws2_32 bcrypt advapi32)
-    add_library(chart STATIC src/chart.cpp src/chart.hpp)
+    add_library(chart STATIC src/chart.cpp src/chart.hpp src/depth_history.hpp)
     target_compile_definitions(chart PUBLIC UNICODE _UNICODE NOMINMAX
         WIN32_LEAN_AND_MEAN WINVER=0x0A00 _WIN32_WINNT=0x0A00)
     target_link_libraries(chart PUBLIC market d2d1 dwrite ole32 windowscodecs)
@@ -39,6 +50,9 @@ if(BUILD_TESTING)
     add_executable(symbol_tests tests/symbol_tests.cpp)
     target_include_directories(symbol_tests PRIVATE src)
     add_test(NAME symbol_tests COMMAND symbol_tests)
+    add_executable(recording_tests tests/recording_tests.cpp)
+    target_link_libraries(recording_tests PRIVATE market)
+    add_test(NAME recording_tests COMMAND recording_tests)
     add_executable(replay_tests tests/replay_tests.cpp)
     target_link_libraries(replay_tests PRIVATE market)
     add_test(NAME replay_tests COMMAND replay_tests)

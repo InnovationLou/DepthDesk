@@ -23,6 +23,7 @@ struct View {
     float mouseY = -1.f;
     bool crosshair = false;
     bool showHeat = true;
+    int heatIntervalMs = 0; // 0 = event timing. Other values sample the closing book.
     bool showTrades = true;
     bool individual = false;  // One dot per print, with exchange coordinates if available.
     bool showQuotes = true;

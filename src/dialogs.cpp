@@ -1,4 +1,5 @@
 #include "dialogs.hpp"
+#include "recording.hpp"
 #include "symbols.hpp"
 
 #include <commctrl.h>
@@ -119,6 +120,13 @@ struct Lookup {
     }
 };
 
+// The directory field also accepts pasted file paths. Validate a new suffix
+// before creating directories, even when the suggested file name is present.
+bool pastedFile(const fs::path& path) {
+    std::error_code error;
+    return path.has_extension() ? !fs::is_directory(path,error) : fs::is_regular_file(path,error);
+}
+
 struct FileRow {
     fs::path path;
     bool directory;
@@ -160,13 +168,11 @@ private:
             const auto& entry = *it;
             std::error_code error;
             const bool dir = entry.is_directory(error);
-            if (error || (!dir && (request.foldersOnly ||
-                                   upper(entry.path().extension().wstring()) != L".CSV"))) continue;
-            if (!dir && upper(entry.path().filename().wstring()).ends_with(L".PRINTS.CSV")) continue;
+            if (error || (!dir && (request.foldersOnly || !recording::isRecordingPath(entry.path())))) continue;
             std::wstring description = L"文件夹";
             if (!dir) {
                 const auto size = entry.file_size(error);
-                description = error ? L"CSV" : std::to_wstring((size+1023)/1024)+L" KB";
+                description = error ? L"行情" : std::to_wstring((size+1023)/1024)+L" KB";
             }
             list.files.push_back({entry.path(),dir,std::move(description)});
         }
@@ -559,7 +565,7 @@ void Dialogs::Impl::open(Kind next,const Session& app) {
             SYSTEMTIME t{};
             GetLocalTime(&t);
             wchar_t suffix[64]{};
-            swprintf_s(suffix,L"-%04u%02u%02u-%02u%02u%02u.csv",t.wYear,t.wMonth,t.wDay,
+            swprintf_s(suffix,L"-%04u%02u%02u-%02u%02u%02u.ddr",t.wYear,t.wMonth,t.wDay,
                        t.wHour,t.wMinute,t.wSecond);
             const auto code = ticker(app.symbol);
             fields[1] = L"FUTU-" + (code.empty() ? std::wstring(L"DepthDesk") : code) + suffix;
@@ -641,17 +647,16 @@ void Dialogs::Impl::accept(bool direct) {
             if (selectedFolder) { navigate(files[selection].path); return; }
             // A pasted full path works in either field, including a new file
             // in a directory that does not yet exist.
-            if (fs::is_regular_file(base,error) ||
-                (upper(base.extension().wstring())==L".CSV" && !fs::is_directory(base,error)))
+            if (base != directory && pastedFile(base))
                 value.path = base;
             else if (!name.empty()) value.path = name.is_absolute() ? name : (base/name);
-            else { warning = L"请选择 CSV 文件或输入完整路径"; return; }
+            else { warning = L"请选择录制文件或输入完整路径"; return; }
             value.path = value.path.lexically_normal();
             if (!value.path.is_absolute()) { warning = L"请输入完整路径"; return; }
             if (fs::is_directory(value.path,error)) { navigate(value.path); return; }
-            if (value.path.extension().empty() && kind == Kind::Record) value.path += L".csv";
-            if (upper(value.path.extension().wstring()) != L".CSV") {
-                warning = L"请选择扩展名为 .csv 的文件";
+            if (value.path.extension().empty() && kind == Kind::Record) value.path += L".ddr";
+            if (!recording::isRecordingPath(value.path)) {
+                warning = kind == Kind::Record ? L"录制文件名请使用 .ddr 扩展名" : L"请选择 .ddr 录制文件";
                 return;
             }
             if (kind == Kind::Record) {
@@ -718,7 +723,7 @@ void Dialogs::Impl::activate(int id,bool twice) {
     case Go: {
         auto path = userPath(fields[0]);
         if (!path.is_absolute()) { warning=L"请输入完整目录路径"; break; }
-        if (browse < 0 && upper(path.extension().wstring()) == L".CSV") accept();
+        if (browse < 0 && pastedFile(path)) accept();
         else navigate(path,false,true);
         break;
     }
@@ -864,7 +869,7 @@ void Dialogs::Impl::drawRows(R rows) {
                     searching() ? L"没有匹配的标的，请尝试输入美股代码" :
                     browse >= 0 ? L"没有子目录，可选择当前目录" :
                     kind==Kind::Record ? L"暂无录制，保存后文件将显示在这里" :
-                    L"此目录没有 CSV 文件，请切换目录或粘贴完整文件路径";
+                    L"此目录没有行情文件，请切换目录或粘贴文件路径";
         text(info,rows,muted,Body,DWRITE_TEXT_ALIGNMENT_CENTER);
         return;
     }
@@ -1004,10 +1009,12 @@ void Dialogs::Impl::drawPanel(R bounds) {
         drawRows({l,y+142,r,b-(browse>=0 ? 104.f : 145.f)});
         if (browse<0) {
             text(L"文件名",rect(l,b-134,58,34),muted);
-            field(1,rect(l+60,b-134,w-60,34),L"选择 CSV，或粘贴完整文件路径");
+            field(1,rect(l+60,b-134,w-60,34),kind==Kind::Record ?
+                  L"输入录制文件名或完整路径" : L"选择 .ddr 录制文件或粘贴完整路径");
         }
         const auto info = browse>=0 ? L"双击进入子目录，或直接选择当前目录" :
-                          kind==Kind::Record ? L"保存为 CSV，已有文件不会被覆盖" : L"支持 DepthDesk 录制文件和行情 CSV";
+                          kind==Kind::Record ? L"未填写扩展名时自动添加 .ddr，已有录制不会被覆盖" :
+                                               L"双击 .ddr 文件开始回放";
         text(warning.empty()?info:warning,rect(l,b-99,w,33),warning.empty()?muted:warn,Small);
         primary=browse>=0 ? L"选择目录" : kind==Kind::Record ? L"开始录制" : L"打开回放";
     } else if (folderSettings) {
@@ -1112,7 +1119,7 @@ int Dialogs::selfTest() {
     result=dialogs.take();
     if (!result || result->rate!=2.) return 38;
     dialogs.open(Kind::Record,session);
-    if (!d.fields[1].ends_with(L".csv") || !d.fields[1].starts_with(L"FUTU-NVDA-")) return 39;
+    if (!d.fields[1].ends_with(L".ddr") || !d.fields[1].starts_with(L"FUTU-NVDA-")) return 39;
     d.key(VK_ESCAPE);
     result=dialogs.take();
     if (!result || result->accepted) return 40;
@@ -1121,33 +1128,56 @@ int Dialogs::selfTest() {
     if (dialogs.active()) return 41;
 
     // Isolated file tests use a freshly created directory and remove only
-    // the fixture created here. No user folders or saved preferences are read.
+    // these fixtures. No user folders or saved preferences are read.
     const auto root = fs::temp_directory_path() / (L"DepthDesk-Dialog-" +
                         std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
     const auto scratch = root/L"recordings";
     if (!fs::create_directory(root) || !fs::create_directory(scratch)) return 45;
     struct Fixture {
-        fs::path folder, sample;
+        fs::path folder, sample, csv, events;
         ~Fixture() {
             std::error_code ec;
             fs::remove(sample,ec);
+            fs::remove(csv,ec);
+            fs::remove(events,ec);
             fs::remove(folder,ec);
             fs::remove(folder.parent_path(),ec);
         }
-    } fixture{scratch,scratch/L"行情测试.csv"};
-    { std::ofstream out(fixture.sample,std::ios::binary); out << "untouched"; }
+    } fixture{scratch,scratch/L"行情测试.DdR",scratch/L"行情测试.csv",scratch/L"行情测试.events"};
+    for (const auto& file : {fixture.sample,fixture.csv,fixture.events}) {
+        std::ofstream out(file,std::ios::binary);
+        out << "untouched";
+    }
     dialogs.init(nullptr,true,{scratch,scratch});
     dialogs.open(Kind::Record,session);
     d.changed(1,fixture.sample.wstring());
     d.accept();
     if (!dialogs.active() || d.warning.empty() || fs::file_size(fixture.sample)!=9) return 46;
+    d.changed(1,L"default.ddr");
     d.changed(0,(scratch/L"new.csv").wstring());
     d.accept();
+    if (!dialogs.active() || d.warning.empty() || fs::exists(scratch/L"new.csv")) return 59;
+    d.changed(0,(scratch/L"new.ddr").wstring());
+    d.accept();
     result=dialogs.take();
-    if (!result || result->path!=scratch/L"new.csv" || fs::exists(result->path)) return 47;
+    if (!result || result->path!=scratch/L"new.ddr" || fs::exists(result->path)) return 47;
+    dialogs.open(Kind::Record,session);
+    d.changed(1,L"无扩展名");
+    d.accept();
+    result=dialogs.take();
+    if (!result || result->path!=scratch/L"无扩展名.ddr" || fs::exists(result->path)) return 57;
     dialogs.open(Kind::Replay,session);
     d.activate(RecordingFolder,false);
-    if (d.files.size()!=1) return 48;
+    if (d.files.size()!=1 || d.files.front().path!=fixture.sample) return 48;
+    for (const auto& file : {fixture.csv,fixture.events}) {
+        d.changed(1,file.wstring());
+        d.accept();
+        if (!dialogs.active() || d.warning.empty()) return 58;
+        d.changed(0,file.wstring());
+        d.activate(Go);
+        if (!dialogs.active() || d.warning.empty()) return 60;
+        d.activate(RecordingFolder);
+    }
     d.activate(rowBase,true);
     result=dialogs.take();
     if (!result || result->path!=fixture.sample) return 49;

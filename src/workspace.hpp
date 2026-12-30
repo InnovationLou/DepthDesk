@@ -14,7 +14,7 @@ namespace bm {
 
 enum Action { None, Heat, Trades, Quotes, Volume, Filter, Bubbles, DotStyle, ZoomOut, ZoomIn,
               Pause, Latest, PriceMode, Search, Connect, Record, AutoRecord, OpenFileAction,
-              OneStep, Speed, Seek, ActionCount };
+              OneStep, Speed, Seek, Timing, ActionCount };
 enum class Drag { None, Pan, Scale, PricePan, Time, Filter, Bubbles, Seek };
 enum class Source { Futu, Replay };
 
@@ -29,6 +29,7 @@ struct Layout {
         bounds = D2D1::RectF(0, chartTop, w, size.height - 27);
         plot = Chart::plot(bounds, view);
         buttons[PriceMode] = D2D1::RectF(plot.right, bounds.top, plot.right + Chart::priceWidth, plot.top);
+        buttons[Timing] = D2D1::RectF(w - 170, bounds.bottom + 3, w - 9, bounds.bottom + 25);
         compact = w < 1160;
         float x = compact ? 268.f : 350.f;
         for (auto id : {Heat, Trades, Quotes, Volume}) {
@@ -121,6 +122,8 @@ struct Workspace {
     HeatScale heatScale;
     bool priceMenuOpen = false;
     int priceMenuSelection = -1;
+    bool timingMenuOpen = false;
+    int timingMenuSelection = -1;
     Drag drag = Drag::None;
     float startX = 0, startY = 0;
     double startRight = 0, startCenter = 0, startRow = 0, startStep = 0;
@@ -188,7 +191,7 @@ struct Workspace {
 
     void latest(bool resetScale) {
         leaveHover();
-        priceMenuOpen = false;
+        timingMenuOpen = priceMenuOpen = false;
         follow = true;
         view.right = market.head();
         if (resetScale || view.axisMode != AxisMode::Manual) view.center = midpoint();
@@ -205,6 +208,9 @@ struct Workspace {
     double width() const { return layout.plot.right - layout.plot.left; }
     double height() const { return layout.plot.bottom - layout.plot.top; }
     bool eventData() const { return hasData() && market.at(market.last()).detailed(); }
+    int heatInterval() const {
+        return eventData() ? view.heatIntervalMs : std::max(view.heatIntervalMs, Market::interval_ms);
+    }
     double fitStep(double right) const {
         // Round outwards so a trade at the very first nanosecond stays visible.
         const double span = std::max(1., right + 1. - market.first());
@@ -242,8 +248,7 @@ struct Workspace {
         rememberZoom();
         paused = true;
         view.individual = view.showTrades = true;
-        const auto& c = market.at(std::min(market.last(), static_cast<std::int64_t>(at)));
-        const double span = c.eventSource == EventSource::Futu ? .5 : .005;
+        constexpr double span = 50. / Market::interval_ms;
         setTimeStep(std::clamp(width()/span, minStep(), maxStep()));
         view.right = std::min(market.head(), at - 1. + width() / (2*view.step));
         follow = view.right >= market.head();
@@ -355,6 +360,7 @@ struct Workspace {
             latest(false);
             break;
         case PriceMode:
+            timingMenuOpen = false;
             priceMenuOpen = !priceMenuOpen;
             priceMenuSelection = static_cast<int>(view.axisMode);
             view.crosshair = false;
@@ -393,7 +399,7 @@ struct Workspace {
         if (x != view.mouseX || y != view.mouseY) leaveHover();
         view.mouseX = x;
         view.mouseY = y;
-        view.crosshair = hasData() && !priceMenuOpen && drag == Drag::None && layout.onPlot(x, y);
+        view.crosshair = hasData() && !priceMenuOpen && !timingMenuOpen && drag == Drag::None && layout.onPlot(x, y);
         if (drag == Drag::Pan || drag == Drag::PricePan) {
             const auto dx = x - startX, dy = y - startY;
             const bool horizontal = drag == Drag::Pan && std::abs(dx) > std::max(3.f, std::abs(dy) * .15f);

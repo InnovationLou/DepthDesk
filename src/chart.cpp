@@ -1,5 +1,6 @@
 #include "chart.hpp"
 #include "bubbles.hpp"
+#include "depth_history.hpp"
 #include "market.hpp"
 
 #include <wrl/client.h>
@@ -52,22 +53,14 @@ std::wstring clockText(Seq ms, bool fine = false) {
     return buf;
 }
 
-std::wstring rawPrice(Seq units) {
-    if (!units) return L"--";
-    wchar_t s[36];
-    swprintf_s(s, units % 100 == 0 ? L"%.2f" : L"%.4f", units / 10000.);
-    return s;
-}
-
 std::wstring eventTime(Seq ms, int offsetNs, int digits = 9) {
     wchar_t fraction[16];
     swprintf_s(fraction, L".%09d", static_cast<int>(ms % 1000) * 1000000 + offsetNs);
     return clockText(ms) + std::wstring(fraction, digits+1);
 }
 
-std::wstring printTime(Seq ms, const PrintInfo* info, const BookEvent* event = nullptr) {
-    return info ? eventTime(ms, info->offsetNs) :
-           event ? eventTime(ms, event->offsetNs) : clockText(ms, true);
+std::wstring printTime(Seq ms, const BookEvent* event) {
+    return event ? eventTime(ms, event->offsetNs) : clockText(ms, true);
 }
 
 std::wstring dateText(Seq ms) {
@@ -96,6 +89,36 @@ struct Frame {
     double indexAt(float x) const { return v.right + 1 + (x - plot.right) / v.step; }
     double start() const { return indexAt(plot.left); }
     double stop() const { return v.right + 1.; }
+    struct HeatSample { Seq index; int ns; };
+    // Sample each wall-clock bucket at its last available instant. Never
+    // read across a gap, a playback cursor, or the right edge of a paused view.
+    HeatSample heatSample(Seq index, int ns) const {
+        const int ms = v.heatIntervalMs;
+        if (!ms) return {index, ns};
+        if (ms > Market::interval_ms) {
+            const auto blank = [](const Column& c) {
+                return !c.has_bid() && !c.has_ask() && c.events.empty();
+            };
+            const auto& current = market.at(index);
+            if (blank(current)) return {index, ns};
+            const Seq stamp = current.timestamp_ms;
+            const Seq until = stamp - stamp % ms + ms;
+            for (Seq next = stamp + Market::interval_ms; next < until && index < last;
+                 next += Market::interval_ms) {
+                const auto& following = market.at(index + 1);
+                if (following.timestamp_ms != next || blank(following)) break;
+                ++index;
+            }
+            ns = Column::durationNs - 1;
+        } else {
+            const int unit = ms * 1'000'000;
+            ns = (ns / unit + 1) * unit - 1;
+        }
+        int edge = market.at(index).throughNs;
+        if (index == last)
+            edge = std::clamp(static_cast<int>(std::llround((stop()-index)*Column::durationNs)), 1, edge);
+        return {index, std::min(ns, edge - 1)};
+    }
     float xAt(double t) const { return plot.right + static_cast<float>((t - stop()) * v.step); }
     double priceAt(float y) const { return v.center + (mid(plot) - y) / v.row; }
     float x(Seq index) const {
@@ -106,10 +129,6 @@ struct Frame {
     }
     float y(double tick) const {
         return mid(plot) - static_cast<float>((tick - v.center) * v.row);
-    }
-    const PrintInfo* evidence(const bubbles::Bubble& dot) const {
-        const auto& data = market.at(dot.first).prints;
-        return dot.tradeIndex >= 0 && !data.empty() ? &data[dot.tradeIndex] : nullptr;
     }
 };
 
@@ -256,7 +275,8 @@ public:
             palette_.reset(m.heat_scale(), threshold);
         }
         newest_ = m.last();
-        if (m.at(f.last).detailed() && heatEvents_.draw(target, f, palette_, shift_)) return;
+        if ((m.at(f.last).detailed() || f.v.heatIntervalMs > Market::interval_ms) &&
+            heatEvents_.draw(target, f, palette_, shift_)) return;
         // Sparse real books can contain orders many dollars away. Never build
         // a texture for the empty gap, or retain one after a long vertical pan.
         std::erase_if(tiles_, [&](const auto& entry) {
@@ -401,6 +421,7 @@ struct Chart::Impl {
     void volume(const Frame& f);
     void ladder(const Frame& f);
     void readout(const Frame& f);
+    void depthTooltip(const Frame& f, Seq time, int ns, int tick);
     void tooltip(const Frame& f);
     void printTooltip(const Frame& f, const bubbles::Bubble& dot);
 };
@@ -733,31 +754,33 @@ void Chart::Impl::readout(const Frame& f) {
     const bool hover = v.crosshair && v.mouseX >= p.left && v.mouseX < p.right &&
                        v.mouseY >= p.top && v.mouseY < p.bottom;
     const auto* dot = hover && v.showTrades && v.individual ? groups.selected() : nullptr;
-    const auto* info = dot ? f.evidence(*dot) : nullptr;
     const auto* event = dot ? m.at(dot->first).execution(dot->tradeIndex) : nullptr;
-    const auto time = dot ? dot->first : hover ? static_cast<Seq>(std::floor(f.indexAt(v.mouseX))) :
+    auto time = dot ? dot->first : hover ? static_cast<Seq>(std::floor(f.indexAt(v.mouseX))) :
                               f.last;
+    const bool inHistory = time >= f.first && time <= f.last;
+    int ns = hover && !dot && inHistory && m.at(time).detailed() ?
+        std::clamp(int((f.indexAt(v.mouseX)-time)*1.e8), 0, m.at(time).throughNs-1) : 0;
+    if (hover && !dot && inHistory && v.showHeat && v.heatIntervalMs) {
+        const auto sample = f.heatSample(time, ns);
+        time = sample.index;
+        ns = sample.ns;
+    }
     const auto tick = dot ? dot->price : static_cast<int>(std::round(f.priceAt(v.mouseY)));
-    const auto price = dot ? rawPrice(Seq(tick) * 100 + dot->subcent) : priceText(tick, m);
+    const auto price = priceText(tick, m);
     if (dot) {
-        text(printTime(m.timestamp_ms(time), info, event), x, y, white);
+        text(printTime(m.timestamp_ms(time), event), x, y, white);
         text(L"$" + price, x + 142, y, white);
         text(std::to_wstring(dot->total()) + L" 股", x + 225, y,
              dot->neutral ? gray : dot->buys ? green : red, left, label);
-        if (info) {
-            text(L"成交前", x + 308, y, dim, left, label);
-            text(rawPrice(info->bid), x + 359, y, green);
-            text(rawPrice(info->ask), x + 450, y, red);
-        } else if (event) {
-            text(m.at(time).eventSource == EventSource::Futu ? L"接收时" : L"事件后", x + 308, y, dim, left, label);
+        if (event) {
+            text(L"接收时", x + 308, y, dim, left, label);
             text(event->bid ? priceText(event->bid,m) : L"--", x+359, y, green);
             text(event->ask ? priceText(event->ask,m) : L"--", x+450, y, red);
         } else text(L"100 ms 时段 · 无逐笔时间", x + 308, y, dim, left, label);
-    } else if (time >= f.first && time <= f.last) {
+    } else if (inHistory) {
         Column partial;
         const auto& col = hover ? m.at(time) : m.at(time).atEdge(f.stop()-time, partial);
         if (hover && col.detailed()) {
-            const int ns = std::clamp(int((f.indexAt(v.mouseX)-time)*1.e8),0,Column::durationNs-1);
             const auto count = col.eventCount(ns);
             text(eventTime(col.timestamp_ms,ns), x,y,white);
             text(L"$" + price, x+142,y,white);
@@ -810,9 +833,7 @@ void Chart::Impl::readout(const Frame& f) {
                 text(status, x + 415, y, v.showTrades && clippedTrades ? 0xffca72 : ink, left, label);
                 if (width(p) >= 1000 && col.detailed() && !col.events.empty()) {
                     const auto& e = col.events.back();
-                    const std::wstring kind = e.kind == 'L' ? L"盘口" : e.kind == 'T' ? L"逐笔" :
-                        e.kind == 'A' || e.kind == 'F' ? L"新增" : e.kind == 'D' ? L"删除" :
-                        e.kind == 'X' ? L"撤量" : e.kind == 'U' ? L"替换" : L"成交";
+                    const std::wstring kind = e.kind == 'L' ? L"盘口" : L"逐笔";
                     text(kind + L"  " + eventTime(col.timestamp_ms,e.offsetNs), x+690,y,0x8ed6ff,left,label);
                 }
             }
@@ -838,27 +859,136 @@ void Chart::Impl::readout(const Frame& f) {
     const float tagY = std::clamp(hy, p.top + 9, p.bottom - 9);
     fill({p.right, tagY - 9, p.right + priceWidth, tagY + 9}, 0xcbe7ff);
     text(price, p.right + priceWidth * .5f, tagY, background, center, price.size() > 8 ? compact : normal);
-    if (time >= f.first && time <= f.last) {
-        const bool precise = info || m.at(time).detailed();
+    if (inHistory) {
+        const bool precise = m.at(time).detailed();
         const float pad = precise ? 72.f : 48.f;
         const float tagX = std::clamp(hx, p.left + pad, p.right - pad);
         fill({tagX - pad, base + 2, tagX + pad, base + 22}, 0xcbe7ff);
-        const int ns = std::clamp(int((f.indexAt(hx)-time)*1.e8),0,Column::durationNs-1);
-        text(precise && !dot ? eventTime(m.timestamp_ms(time),ns) : printTime(m.timestamp_ms(time),info,event),
+        text(precise && !dot ? eventTime(m.timestamp_ms(time),ns) : printTime(m.timestamp_ms(time),event),
              tagX, base + 12, background, center);
     }
     if (dot) printTooltip(f, *dot);
     else if (v.showTrades && groups.selected()) tooltip(f);
+    else if (v.showHeat && inHistory) depthTooltip(f, time, ns, tick);
+}
+
+void Chart::Impl::depthTooltip(const Frame& f, Seq time, int ns, int tick) {
+    const auto p = f.plot;
+    constexpr float w = 320, gap = 17, row = 18;
+    const float mx = f.v.mouseX, my = f.v.mouseY;
+    // If neither side can fit the panel, shorten it to stay entirely above
+    // or below the crosshair, even at the minimum window size.
+    const bool beside = std::max(mx-p.left, p.right-mx) >= w + gap + 4;
+    const float room = beside ? height(p)-8 : std::max(my-p.top, p.bottom-my)-gap-4;
+    if (width(p) < w + 8 || room < 56) return;
+    const auto& m = f.market;
+    const auto history = depthHistory(m, time, ns, tick);
+    const auto& points = history.changes;
+    // Keep empty space clear. A level that just disappeared still has history.
+    if (!history.current && points.empty()) return;
+
+    const bool graph = !points.empty() && history.spanNs && room >= 154;
+    const float table = graph ? 90.f : 32.f;
+    const int rows = std::min({5, static_cast<int>(points.size()),
+                               static_cast<int>((room - table - 31) / row)});
+    const float h = rows > 0 ? table + 31 + rows * row : 56;
+    const float x = std::clamp(mx + gap + w > p.right - 4 ? mx - gap - w : mx + gap,
+                               p.left + 4, p.right - w - 4);
+    const float y = std::clamp(my + gap + h > p.bottom - 4 ? my - gap - h : my + gap,
+                               p.top + 4, p.bottom - h - 4);
+    const float start = x + 12, end = x + w - 12;
+    const auto changeColor = [](int d) { return d > 0 ? green : d < 0 ? red : dim; };
+    const auto signedSize = [](int d) { return (d > 0 ? L"+" : L"") + std::to_wstring(d); };
+    const auto age = history.spanNs;
+    wchar_t duration[32];
+    if (age >= 1'000'000'000) swprintf_s(duration, L"%.1f 秒", age / 1.e9);
+    else if (age >= 1'000'000) swprintf_s(duration, L"%.1f 毫秒", age / 1.e6);
+    else if (age >= 1'000) swprintf_s(duration, L"%.1f 微秒", age / 1.e3);
+    else swprintf_s(duration, L"%lld 纳秒", age);
+
+    constexpr Color blue = 0x74caff;
+    fill({x-1,y-1,x+w+1,y+h+1}, 0x40586d);
+    fill({x,y,x+w,y+h}, 0x0c1725, .99f);
+    fill({x,y,x+2,y+h}, blue);
+    text(L"挂单变化", start, y+16, ink, left, label);
+    text(L"$" + priceText(tick,m), x+73, y+16, white);
+    const std::wstring side = !history.current ? L"此时" : history.buy ? L"买盘" : L"卖盘";
+    text(side + L"  " + std::to_wstring(history.current) + L" 股", end, y+16,
+         !history.current ? ink : history.buy ? green : red, right, label);
+    if (rows <= 0) {
+        if (points.empty())
+            text(age ? std::wstring(duration) + L"内挂单量未变" : L"当前为首个可用盘口",
+                 start, y+39, dim, left, label);
+        else {
+            const auto& last = points.front();
+            text(L"最近变化", start, y+39, dim, left, label);
+            text(std::to_wstring(last.before) + L" → " + std::to_wstring(last.after), x+235, y+39, ink, right);
+            text(signedSize(last.after-last.before), end, y+39, changeColor(last.after-last.before), right);
+        }
+        return;
+    }
+    const bool precise = m.at(time).detailed();
+    if (graph) {
+        int low = history.current, high = low;
+        for (const auto& point : points) {
+            low = std::min(low, point.before);
+            high = std::max(high, point.before);
+        }
+        const auto level = [&](int size) { return y+61 - 27.f*(size-low)/(high-low); };
+        fill({start,y+30,end,y+65}, 0x132436);
+        float lastX = end;
+        // Work back from the cursor, preserving time spent at each size.
+        const auto step = [&](float at, int size) {
+            const float top = level(size);
+            fill({at,top,lastX,y+65},blue,.14f);
+            line(at,top,lastX,top,blue,1,1.5f);
+            lastX = at;
+        };
+        for (const auto& point : points) {
+            const float at = end - (end-start)*static_cast<float>(double(point.ageNs)/age);
+            step(at, point.after);
+            line(at,level(point.before),at,level(point.after),blue,1,1.5f);
+        }
+        step(start, points.back().before);
+        rt->FillEllipse({{end,level(history.current)},2.5f,2.5f},color(white));
+        const int net = history.current - points.back().before;
+        text(std::wstring(duration) + L"前", start, y+77, dim, left, label);
+        text(L"净变化  " + signedSize(net), x+w*.5f, y+77, changeColor(net), center, label);
+        text(precise ? eventTime(m.timestamp_ms(time),ns,3) : clockText(m.timestamp_ms(time),true),
+             end, y+77, ink, right);
+    }
+    const float top = y + table;
+    line(start,top,end,top,divider);
+    text(L"美东时间 ↓", start, top+12, dim, left, label);
+    text(L"挂单量（股）", x+177, top+12, dim, center, label);
+    text(L"增减", end, top+12, dim, right, label);
+    // Milliseconds are easier to scan. Keep all nine digits when multiple
+    // changes would otherwise share the same displayed time.
+    bool fine = false;
+    for (int j = 1; j < rows; ++j)
+        if (points[j].frame == points[j-1].frame &&
+            points[j].offsetNs / 1000000 == points[j-1].offsetNs / 1000000) fine = true;
+    for (int j = 0; j < rows; ++j) {
+        const auto& point = points[j];
+        const float cy = top + 32 + j*row;
+        const int delta = point.after - point.before;
+        const auto ms = m.timestamp_ms(point.frame);
+        text(precise ? eventTime(ms,point.offsetNs,fine ? 9 : 3) : clockText(ms,true),
+             start, cy, ink, left, fine ? compact : normal);
+        text(std::to_wstring(point.before), x+164, cy, ink, right, fine ? compact : normal);
+        text(L"→", x+177, cy, dim, center, label);
+        text(std::to_wstring(point.after), x+190, cy, white);
+        text(signedSize(delta), end, cy, changeColor(delta), right, std::abs(delta) >= 10000000 ? compact : normal);
+    }
 }
 
 void Chart::Impl::printTooltip(const Frame& f, const bubbles::Bubble& dot) {
     const auto& m = f.market;
     const auto& col = m.at(dot.first);
-    const auto* info = f.evidence(dot);
     const auto* event = col.execution(dot.tradeIndex);
     const float x0 = f.x(dot), y0 = f.y(dot.tick()), gap = dot.radius + 14;
     const auto p = f.plot;
-    const float w = 258, h = info || event ? 168.f : 117.f;
+    const float w = 258, h = event ? 168.f : 117.f;
     if (height(p) < h + 6) return;
     const float x = std::clamp(x0 + gap + w > p.right ? x0 - gap - w : x0 + gap, p.left + 3, p.right - w - 3);
     const float y = std::clamp(y0 - h * .5f, p.top + 3, p.bottom - h - 3);
@@ -870,39 +1000,29 @@ void Chart::Impl::printTooltip(const Frame& f, const bubbles::Bubble& dot) {
     rt->DrawEllipse(D2D1::Ellipse({x0, y0}, dot.radius + 1.5f, dot.radius + 1.5f), color(white));
     fill({x,y,x+w,y+h}, background, .98f);
     fill({x,y,x+2,y+h}, accent);
-    text(L"$" + rawPrice(Seq(dot.price) * 100 + dot.subcent), x+12, y+16, white);
+    text(L"$" + priceText(dot.price, m), x+12, y+16, white);
     const auto side = dot.neutral ? L"方向未知" : dot.buys ? L"主动买入" : L"主动卖出";
     text(std::to_wstring(dot.total()) + L" 股   " + side, end, y+16, accent, right, label);
-    text(printTime(col.timestamp_ms, info, event), x+12, y+37, ink);
+    text(printTime(col.timestamp_ms, event), x+12, y+37, ink);
     const auto quotes = [&](float dy, const wchar_t* title, const std::wstring& bid, const std::wstring& ask) {
         text(title, x+12, y+dy, dim, left, label);
         text(bid, x+155, y+dy, green, right);
         text(ask, end, y+dy, red, right);
     };
-    if (info) {
-        const auto type = info->type == 'P' ? L"P  非显示成交" : info->type == 'Q' ? L"Q  集合竞价" :
-                          info->type == 'C' ? L"C  指定价成交" : L"E  挂单成交";
-        text(type, end, y+37, dim, right, label);
-        quotes(62, L"成交前买卖一", rawPrice(info->bid), rawPrice(info->ask));
-        text(L"ITCH 序号", x+12, y+108, dim, left, label);
-        text(std::to_wstring(info->sequence), end, y+108, ink, right);
-        text(L"成交编号", x+12, y+127, dim, left, label);
-        text(std::to_wstring(info->match), end, y+127, ink, right);
-    } else if (event) {
-        const bool futu = col.eventSource == EventSource::Futu;
-        text(futu ? L"本机接收 · 美东" : L"Nasdaq 事件",end,y+37,dim,right,label);
-        text(futu ? L"源时间 UTC" : L"消息类型",x+12,y+62,dim,left,label);
-        text(futu ? (event->sourceMs > 0 ? eventTime(event->sourceMs,0,3) : L"--") :
-             std::wstring(1,event->kind),end,y+62,ink,right);
-        text(futu ? L"富途逐笔序号" : L"ITCH 序号",x+12,y+108,dim,left,label);
-        text(event->sequence ? std::to_wstring(event->sequence) : L"--",end,y+108,ink,right);
-        text(futu ? L"按推送先后排列，源时间仅供核对" : L"主文件采用整美分成交价",x+12,y+127,dim,left,label);
-    } else text(L"仅有 100 ms 时段", end, y+37, dim, right, label);
-    if (event)
-        quotes(83, col.eventSource == EventSource::Futu ? L"接收时盘口" : L"事件后买卖一",
+    if (event) {
+        text(L"本机接收 · 美东",end,y+37,dim,right,label);
+        text(L"源时间 UTC",x+12,y+62,dim,left,label);
+        text(event->sourceMs > 0 ? eventTime(event->sourceMs,0,3) : L"--",end,y+62,ink,right);
+        quotes(83, L"接收时盘口",
                event->bid ? priceText(event->bid,m) : L"--",event->ask ? priceText(event->ask,m) : L"--");
-    else quotes(info ? 83.f : 65.f, L"帧末买卖一", col.has_bid() ? priceText(col.bid,m) : L"--",
-                col.has_ask() ? priceText(col.ask,m) : L"--");
+        text(L"富途逐笔序号",x+12,y+108,dim,left,label);
+        text(event->sequence ? std::to_wstring(event->sequence) : L"--",end,y+108,ink,right);
+        text(L"按推送先后排列，源时间仅供核对",x+12,y+127,dim,left,label);
+    } else {
+        text(L"仅有 100 ms 时段", end, y+37, dim, right, label);
+        quotes(65, L"帧末买卖一", col.has_bid() ? priceText(col.bid,m) : L"--",
+               col.has_ask() ? priceText(col.ask,m) : L"--");
+    }
     line(x+12, y+h-31, end, y+h-31, divider);
     text(L"第 " + std::to_wstring(groups.selection()+1) + L" / " + std::to_wstring(groups.hits.size()) +
          L" 笔", x+12, y+h-16, ink, left, label);

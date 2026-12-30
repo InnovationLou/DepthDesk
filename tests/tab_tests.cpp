@@ -30,23 +30,30 @@ struct Scratch {
     fs::path dir = fs::temp_directory_path() /
         ("DepthDesk-tabs-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64()));
     fs::path config = dir / L"配置" / L"subscriptions.txt";
-    fs::path apple = dir / "aapl.csv";
-    fs::path nvda = dir / "nvda.csv";
+    fs::path apple = dir / "aapl.ddr";
+    fs::path nvda = dir / "nvda.ddr";
     fs::path autoDir = dir / L"自动录制";
     Scratch() {
         require(fs::create_directory(dir), "Unable to create test directory");
-        std::ofstream sample(nvda, std::ios::binary);
-        sample << "timestamp,symbol,trade_price,trade_size,side\n"
-                  "2026-01-05 09:30:00,NVDA,140,10,B\n"
-                  "2026-01-05 09:30:01,NVDA,141,5,S\n";
-        sample.close();
-        require(sample.good(), "Unable to create test replay");
+        bm::Recorder sample;
+        sample.startNew(nvda, "US.NVDA");
+        bm::Column c;
+        c.bid = 14000;
+        c.ask = 14001;
+        c.bids[0] = c.asks[0] = 100;
+        for (int i = 0; i <= 10; ++i) {
+            c.timestamp_ms = 1767605400000LL + i * bm::Market::interval_ms;
+            if (i == 0) c.trades.push_back({14000, 10, true});
+            if (i == 10) c.trades.push_back({14100, 5, false});
+            sample.write(c);
+            c.trades.clear();
+        }
+        sample.stop();
     }
     ~Scratch() {
         std::error_code ec;
         fs::remove_all(autoDir, ec);
-        for (const auto& path : {apple, nvda, fs::path(apple).replace_extension(".events"),
-                                 fs::path(nvda).replace_extension(".events"), config, config.parent_path(), dir})
+        for (const auto& path : {apple, nvda, config, config.parent_path(), dir})
             fs::remove(path, ec);
     }
 };
@@ -91,6 +98,12 @@ void check_first_run() {
         require(tabs.count() == 1 && tabs.active().source == Source::Replay && !tabs.active().error,
                 "Explicit replay failed to open in its own tab");
         require(!tabs.active().canRecord(), "File playback cannot masquerade as live data");
+        tabs.active().seekTo(2);
+        waitFor(tabs, [&] { return !tabs.active().loading; });
+        tabs.active().previousEvent();
+        waitFor(tabs, [&] { return !tabs.active().loading; });
+        require(tabs.active().paused && tabs.active().market.last() == 1,
+                "A snapshot-only recording should rewind by one interval");
         rejects([&] { tabs.record(temp.nvda); });
         finish(tabs);
     }
@@ -151,6 +164,8 @@ void check_restore() {
 
 void check_independent_recordings() {
     Scratch temp;
+    fs::create_directory(temp.autoDir);
+    const auto nvda = temp.autoDir / "nvda.ddr";
     Tabs tabs(temp.config);
     tabs.connect(L"AAPL", 11111);
     tabs.connect(L"NVDA", 11111);
@@ -165,7 +180,7 @@ void check_independent_recordings() {
     tabs.switchTo(1);
     rejects([&] { tabs.record(temp.apple); });
     rejects([&] { tabs.openReplay(temp.apple); });
-    tabs.record(temp.nvda);
+    tabs.record(nvda);
     tabs.tick(100);
     require(apple->market.last() == 1 && tabs.active().market.last() == 1 &&
             apple->recording && tabs.active().recording && tabs.anyRecording(), "Background feed did not advance");
@@ -177,7 +192,7 @@ void check_independent_recordings() {
     bm::Replay playback;
     bm::Market market;
     for (bool first : {true, false}) {
-        playback.open(first ? temp.apple : temp.nvda);
+        playback.open(first ? temp.apple : nvda);
         require(playback.size() == 4 && playback.symbol() == (first ? "US.AAPL" : "US.NVDA"),
                 "Wrong symbol or missing final feed interval");
         playback.seek(market, 3);
@@ -205,7 +220,12 @@ void check_errors() {
     rejects([&] { tabs.connect(L"AAPL", 0); });
     tabs.connect(L"NVDA", 11111);
     tabs.tick(0);
-    tabs.record(temp.dir / "missing" / "record.csv");
+    const auto priorSize = fs::file_size(temp.nvda);
+    tabs.record(temp.nvda);
+    waitFor(tabs, [&] { return tabs.active().saveFailed; });
+    require(!tabs.takeError().empty() && fs::file_size(temp.nvda) == priorSize,
+            "Manual recording overwrote a pre-existing replay");
+    tabs.record(temp.dir / "missing" / "record.ddr");
     finish(tabs);
     require(!tabs.takeError().empty(), "Closing a tab swallowed the recorder failure");
 }
@@ -297,6 +317,102 @@ void check_live_history() {
     finish(tabs);
 }
 
+void check_live_previews() {
+    Scratch temp;
+    Tabs tabs(false);
+    tabs.setAutoRecord(temp.autoDir);
+    tabs.connect(L"PREVIEW", 11111);
+    auto& s = tabs.active();
+    const auto& m = s.market;
+    // This stream emits two partial versions and a close per interval.
+    // Include the first frame of a new 256-frame live index block.
+    constexpr int frames = 256;
+    for (int i = 0; i <= frames * 3; ++i) {
+        tabs.tick(25);
+        const auto& c = m.at(m.last());
+        require(s.automaticRecording() && m.last() == i / 3 && c.events.size() == (i % 3) + 1u &&
+                c.events.back().sequence == i + 1u && s.view.right == m.head() &&
+                (c.throughNs == bm::Column::durationNs) == (i % 3 == 2),
+                "Live preview waited for close or created an extra interval");
+    }
+    const auto first = s.recordingPath();
+    // The producer has supplied the second prefix since the last visible tick.
+    // Stopping must seal that version without sealing the live preview itself.
+    s.stopRecording();
+    s.stopRecording();
+    require(m.last() == frames && m.at(frames).throughNs == 2000001 &&
+            m.session_volume(14000,true) == (frames + 1) * 10 &&
+            m.session_volume(14000,false) == frames * 10 &&
+            m.session_neutral_volume(14000) == (frames + 1) * 10,
+            "Stopping ignored the newest pending prefix or double counted its trades");
+    int n = 0;
+    m.visitTrades(0, frames, [&](const bm::Market::Print& trade) {
+        require(trade.frame == n / 3 && trade.index == n % 3, "Live trade index contains stale prefixes");
+        ++n;
+    });
+    require(n == frames * 3 + 2, "Live trade index lost or duplicated a prefix");
+    waitFor(tabs, [&] { return !s.saving; });
+    require(!s.saveFailed && s.connected, "Stopping a live preview interrupted the subscription");
+    bm::Replay replay;
+    replay.open(first);
+    require(replay.size() == frames + 1 && replay.hasEvents() && replay.warning().empty(),
+            "Auto recording wrote intermediate previews as additional frames");
+    bm::Column c;
+    n = 0;
+    while (replay.read_next(c)) {
+        require(c.throughNs == bm::Column::durationNs && c.events.size() == (n < frames*3 ? 3u : 2u),
+                "Preview recording left an unsealed or incomplete interval");
+        for (const auto& event : c.events)
+            require(event.sequence == static_cast<std::uint64_t>(++n), "Recorded preview sequence mismatch");
+    }
+    require(n == frames * 3 + 2, "Stop lost the final partial interval");
+
+    // Enabling auto recording mid-interval must pin only closed history.
+    // The producer seals the pending second prefix when disconnected.
+    tabs.setAutoRecord({});
+    s.disconnect();
+    tabs.connect(L"PREVIEW", 11111);
+    tabs.tick(25);
+    tabs.setAutoRecord(temp.autoDir);
+    const auto second = s.recordingPath();
+    finish(tabs);
+    require(second != first && tabs.takeError().empty(), "Preview reconnect failed");
+    replay.open(second);
+    require(replay.size() == 1 && replay.read_next(c) && c.events.size() == 2 &&
+            c.events.back().sequence == 2, "Rapid disconnect duplicated or omitted a live preview");
+}
+
+void check_quiet_preview_stop() {
+    Scratch temp;
+    // The worker holds one open batch with no further pushes. Repeated UI
+    // refreshes must not submit it, and each stop route should seal it once.
+    for (const bool manual : {false, true}) {
+        Tabs tabs(false);
+        if (!manual) tabs.setAutoRecord(temp.autoDir);
+        tabs.connect(L"QUIET", 11111);
+        auto& s = tabs.active();
+        tabs.tick(25);
+        if (manual) s.record(temp.apple);
+        const auto path = s.recordingPath();
+        for (int i = 0; i < 3; ++i) tabs.tick(25);
+        require(s.recording && s.market.last() == 0 && s.market.at(0).throughNs == 1000001 &&
+                s.market.session_volume(14000,true) == 10, "A quiet live prefix was duplicated");
+        if (manual) s.stopRecording();
+        s.disconnect();
+        s.stopRecording();
+        require(s.market.last() == 0 && s.market.at(0).throughNs == bm::Column::durationNs &&
+                s.market.session_volume(14000,true) == 10, "A quiet close did not replace its prefix");
+        finish(tabs);
+        require(tabs.takeError().empty(), "Unable to save a quiet prefix");
+        bm::Replay replay;
+        replay.open(path);
+        bm::Column c;
+        require(replay.size() == 1 && replay.read_next(c) && c.events.size() == 1 &&
+                c.events[0].sequence == 1 && c.trades.size() == 1 && !replay.read_next(c),
+                "A quiet prefix was saved more than once or lost");
+    }
+}
+
 void check_auto_record_history() {
     Scratch temp;
     Tabs tabs(false);
@@ -315,7 +431,8 @@ void check_auto_record_history() {
     tabs.setAutoRecord(temp.autoDir);
     const auto file = live.recordingPath();
     require(live.autoRecordEnabled() && live.automaticRecording() && live.recording &&
-            file.parent_path() == temp.autoDir, "Auto recording missed a paused background tab");
+            file.parent_path() == temp.autoDir && file.extension() == ".ddr",
+            "Auto recording missed a paused background tab or used the wrong format");
     for (int i = 0; i < incoming; ++i) tabs.tick(100);
     require(live.paused && live.view.right == cached - 1 && !tabs.active().recording &&
             !tabs.active().autoRecordEnabled() && tabs.anyRecording() && !tabs.anyRecording(false),
@@ -401,7 +518,7 @@ void check_auto_record_fast_reconnect() {
     require(tabs.takeError().empty(), "Fast reconnect reported a save error");
     int count = 0;
     for (const auto& item : fs::directory_iterator(temp.autoDir)) {
-        if (item.path().extension() != ".csv") continue;
+        if (item.path().extension() != ".ddr") continue;
         bm::Replay replay;
         replay.open(item.path());
         require(replay.symbol() == "US.AAPL" && replay.size() == (item.path() == first ? 3 : 2),
@@ -432,7 +549,7 @@ void check_background_failure() {
     Tabs tabs(temp.config);
     tabs.connect(L"AAPL", 11111);
     tabs.tick(100);
-    tabs.record(temp.dir / "missing" / "record.csv");
+    tabs.record(temp.dir / "missing" / "record.ddr");
     tabs.connect(L"NVDA", 11111);
     waitFor(tabs, [&] { return tabs.at(0).saveFailed; });
     require(tabs.takeError().find(L"AAPL") != std::wstring::npos,
@@ -445,7 +562,7 @@ void check_background_failure() {
 
     // Each recording attempt gets its own notification, even on the same tab.
     for (int attempt = 0; attempt < 2; ++attempt) {
-        tabs.record(temp.dir / "missing" / "again.csv");
+        tabs.record(temp.dir / "missing" / "again.ddr");
         waitFor(tabs, [&] { return tabs.active().saveFailed; });
         require(tabs.takeError().find(L"NVDA") != std::wstring::npos,
                 "A new recording failure was suppressed");
@@ -486,6 +603,45 @@ void check_fifty_tabs() {
     require(tabs.takeError().empty() && stops == stopped + count, "Some of the 50 workers failed to stop");
 }
 
+void check_parallel_recordings() {
+    Scratch temp;
+    Tabs tabs(false);
+    tabs.setAutoRecord(temp.autoDir);
+    constexpr int count = 50, frames = 300;
+    std::vector<fs::path> files;
+    for (int i = 0; i < count; ++i) tabs.connect(L"BATCH" + std::to_wstring(i), 11111);
+    // Each simulated interval has one book update, three trades and two
+    // replaceable previews. Shutdown also seals the next partial interval.
+    for (int t = 0; t < frames * 3; ++t) {
+        if (t % 43 == 0) tabs.switchTo(t % count);
+        tabs.tick(25);
+    }
+    for (int i = 0; i < count; ++i) {
+        require(tabs.at(i).automaticRecording(), "Parallel recorder did not start");
+        files.push_back(tabs.at(i).recordingPath());
+    }
+    finish(tabs);
+    require(tabs.takeError().empty(), "Parallel recording reported a failure");
+    for (int i = 0; i < count; ++i) {
+        bm::Replay replay;
+        replay.open(files[i]);
+        require(replay.size() == frames + 1 && replay.symbol() == "US.BATCH" + std::to_string(i) &&
+                replay.hasEvents() && replay.warning().empty(), "Mixed, lost or truncated recordings");
+        bm::Column c;
+        int sequence = 0;
+        while (replay.read_next(c)) {
+            const int frame = static_cast<int>(replay.position());
+            require(c.depth(14000) == 101 + frame && c.changes.size() == 1 &&
+                    c.changes.front().before == 100 + frame && c.events.size() == c.trades.size() + 1 &&
+                    c.trades.size() == (frame == frames ? 1u : 3u), "Incorrect parallel depth or trade count");
+            for (const auto& e : c.events)
+                if (e.tradeIndex >= 0)
+                    require(e.sequence == static_cast<std::uint64_t>(++sequence), "Duplicate or missing trade");
+        }
+        require(sequence == frames * 3 + 1, "Final partial interval lost");
+    }
+}
+
 void check_port_change() {
     Scratch temp;
     {
@@ -524,6 +680,8 @@ int main() {
         check_errors();
         check_background_updates();
         check_live_history();
+        check_live_previews();
+        check_quiet_preview_stop();
         check_auto_record_history();
         check_auto_record_controls();
         check_auto_record_fast_reconnect();
@@ -531,6 +689,7 @@ int main() {
         check_background_failure();
         check_port_change();
         check_fifty_tabs();
+        check_parallel_recordings();
         require(starts == stops, "A worker survived tab shutdown");
         std::cout << "Empty startup, restore, tab isolation and final recording flush passed.\n";
         return 0;

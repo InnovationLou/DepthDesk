@@ -336,6 +336,7 @@ public:
         return eastern_;
     }
     int offsetNs() const { return offset_; }
+    std::int64_t startTicks() const { return start_ * 10000; }
     int untilNext() const {
         return static_cast<int>(std::clamp<std::int64_t>(start_ + Market::interval_ms - receiptTicks() / 10000,
                                                          0, Market::interval_ms));
@@ -476,6 +477,17 @@ public:
         events_.push_back({ns, seq, state.bid, state.ask, static_cast<int>(trades_.size()),
                            static_cast<int>(changes_.size()), 'T', tradedAt});
         trades_.push_back(t);
+    }
+
+    Column preview(const Column& state, std::int64_t period, std::int64_t startTicks) const {
+        auto copy = *this;
+        auto out = copy.close(state, period);
+        // Extend the newest book to the actual sampling instant. The clock
+        // resolves 100 ns, leaving room to distinguish even the latest push
+        // from a closed interval while the producer drains buffered packets.
+        out.throughNs = static_cast<int>(std::clamp<std::int64_t>((receiptTicks() - startTicks) * 100,
+            out.events.back().offsetNs + 1, Column::durationNs - 1));
+        return out;
     }
 
     Column close(const Column& state, std::int64_t period) {
@@ -766,17 +778,24 @@ struct FutuFeed::Impl {
     mutable std::mutex guard;
     FutuStatus current;
     std::deque<Column> queue;
+    // The producer appends in place. Only a UI request makes a copy of the
+    // current prefix, bounded by the screen refresh rate, not the push rate.
+    Column lastBook;
+    PushBatch batch;
+    std::int64_t pendingPeriod = -1, startTicks = 0;
     std::jthread worker;
 
     void report(const FutuStatus& status) {
         std::lock_guard lock(guard);
         current = status;
     }
-    void publish(Column col, const FutuStatus* updated) {
-        Market::validate(col);
+    void publish(std::int64_t period, const FutuStatus* updated) {
         std::lock_guard lock(guard);
         if (queue.size() >= 600)
             throw std::runtime_error("行情队列积压超过 60 秒，已停止接收，请重新连接");
+        pendingPeriod = -1;
+        auto col = batch.close(lastBook, period);
+        Market::validate(col);
         queue.push_back(std::move(col));
         if (updated) current = *updated;
     }
@@ -810,8 +829,6 @@ struct FutuFeed::Impl {
         bool subscribed = false;
         unsigned snapshotSeq = 0;
         std::uint64_t pushes = 0;
-        Column lastBook;
-        PushBatch batch;
         ReceiptClock receipt;
         auto period = receipt.read();
         const auto deadline = Clock::now() + 10s;
@@ -849,7 +866,7 @@ struct FutuFeed::Impl {
                 if (changed) report(status);
                 return;
             }
-            publish(batch.close(lastBook, period), changed ? &status : nullptr);
+            publish(period, changed ? &status : nullptr);
         };
         try {
             while (!cancel.stop_requested()) {
@@ -882,8 +899,13 @@ struct FutuFeed::Impl {
                     const auto na = parseSide(data, false, next);
                     if ((!nb && !na) || (nb && na && next.bid >= next.ask)) continue;
                     Market::validate(next);
-                    batch.update(lastBook, next, data, receipt.offsetNs());
-                    lastBook = std::move(next);
+                    {
+                        std::lock_guard lock(guard);
+                        batch.update(lastBook, next, data, receipt.offsetNs());
+                        lastBook = std::move(next);
+                        pendingPeriod = period;
+                        startTicks = receipt.startTicks();
+                    }
                     ++status.books;
                     statusChanged = true;
                     status.bidLevels = nb;
@@ -909,8 +931,14 @@ struct FutuFeed::Impl {
                         }
                         const auto dir = t.value("dir", 0);
                         const bool neutral = dir != 1 && dir != 2;
-                        batch.print(lastBook, receipt.offsetNs(), static_cast<std::uint64_t>(seq),
-                                    tradeTime(t), {p, static_cast<int>(size), dir == 1, neutral});
+                        const auto tradedAt = tradeTime(t);
+                        {
+                            std::lock_guard lock(guard);
+                            batch.print(lastBook, receipt.offsetNs(), static_cast<std::uint64_t>(seq),
+                                        tradedAt, {p, static_cast<int>(size), dir == 1, neutral});
+                            pendingPeriod = period;
+                            startTicks = receipt.startTicks();
+                        }
                         ++status.prints;
                         statusChanged = true;
                         if (neutral) ++status.neutral;
@@ -935,6 +963,9 @@ void FutuFeed::start(std::string symbol, unsigned short port) {
     {
         std::lock_guard lock(impl_->guard);
         impl_->queue.clear();
+        impl_->lastBook = {};
+        impl_->batch = {};
+        impl_->pendingPeriod = -1;
         impl_->current = status;
     }
     impl_->worker = std::jthread([ptr = impl_.get(), status, symbol = std::move(symbol), port]
@@ -961,9 +992,14 @@ void FutuFeed::stop() {
     impl_->current.state = FutuState::Idle;
     impl_->current.message.clear();
 }
-bool FutuFeed::pop(Column& out) {
+bool FutuFeed::pop(Column& out, bool includePreview) {
     std::lock_guard lock(impl_->guard);
-    if (impl_->queue.empty()) return false;
+    if (impl_->queue.empty()) {
+        if (!includePreview || impl_->pendingPeriod < 0) return false;
+        out = impl_->batch.preview(impl_->lastBook, impl_->pendingPeriod, impl_->startTicks);
+        impl_->pendingPeriod = -1;
+        return true;
+    }
     out = std::move(impl_->queue.front());
     impl_->queue.pop_front();
     return true;

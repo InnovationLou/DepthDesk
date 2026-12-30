@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cwchar>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -21,14 +22,18 @@ int main(int argc, char** argv) {
             std::cout << "symbols=" << symbols.size() << " funds=" << funds << '\n';
             return 0;
         }
-        if (argc > 5) throw std::runtime_error("Usage: futu_probe [US.NVDA [11111 [seconds [output]]]]");
+        if (argc > 5) throw std::runtime_error("Usage: futu_probe [US.NVDA [11111 [seconds [output.ddr]]]]");
         const std::string symbol = argc > 1 ? argv[1] : "US.NVDA";
         const auto port = argc > 2 ? std::stoi(argv[2]) : 11111;
         const auto duration = argc > 3 ? std::stoi(argv[3]) : 10;
         if (port < 1 || port > 65535 || duration < 1 || duration > 300)
             throw std::runtime_error("Invalid port or duration");
-        if (argc == 5 && std::filesystem::exists(argv[4]))
-            throw std::runtime_error("Recording already exists");
+        if (argc == 5) {
+            const std::filesystem::path output(argv[4]);
+            if (_wcsicmp(output.extension().c_str(), L".ddr") != 0)
+                throw std::runtime_error("Expected an output path ending in .ddr");
+            if (std::filesystem::exists(output)) throw std::runtime_error("Recording already exists");
+        }
         bm::Recorder recorder;
         bm::Market market;
         bm::FutuFeed feed;
@@ -42,7 +47,7 @@ int main(int argc, char** argv) {
             while (feed.pop(c)) {
                 market.append(c);
                 if (argc == 5) {
-                    if (!recorder.active()) recorder.start(argv[4], symbol);
+                    if (!recorder.active()) recorder.startNew(argv[4], symbol);
                     recorder.write(c);
                 }
                 for (const auto& t : c.trades) ++(t.neutral ? neutral : t.buy ? buys : sells);

@@ -1,5 +1,6 @@
 #include "session.hpp"
 #include "replay.hpp"
+#include "depth_history.hpp"
 #include "mock_futu.hpp"
 
 #include <chrono>
@@ -53,15 +54,26 @@ void step(Session& s, int frame, std::size_t count) {
     bm::Market::validate(current(s));
 }
 
+void back(Session& s, int frame, std::size_t count) {
+    s.previousEvent();
+    waitFor(s, [&]{ return !s.loading; });
+    const auto& c = current(s);
+    check(s.paused && s.follow && s.market.last() == frame && c.events.size() == count &&
+          c.throughNs == (count ? c.events.back().offsetNs + 1 : 1),
+          "Reverse step skipped an event or selected a wrong clock position");
+    bm::Market::validate(c);
+}
+
 struct Fixture {
     fs::path dir = fs::temp_directory_path() /
         ("DepthDesk-events-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64()));
-    fs::path csv = dir / "ticker.csv";
+    fs::path recording = dir / "ticker.ddr";
     Fixture() { check(fs::create_directory(dir), "Cannot create scratch directory"); }
     ~Fixture() {
         std::error_code ec;
-        fs::remove(csv, ec);
-        fs::remove(dir / "ticker.events", ec);
+        fs::remove(recording, ec);
+        fs::remove(dir / "gap.ddr", ec);
+        fs::remove(dir / "burst.ddr", ec);
         fs::remove(dir, ec);
     }
 };
@@ -70,7 +82,7 @@ struct Fixture {
 // is a ticker push, which by itself never removes liquidity from the book.
 void makeRecording(const fs::path& path) {
     bm::Recorder out;
-    out.start(path, "US.TEST.PR");
+    out.startNew(path, "US.TEST.PR");
     Column c;
     c.timestamp_ms = 1767605400000LL;
     c.eventSource = EventSource::Futu;
@@ -126,6 +138,7 @@ void checkAutoBackfill(const fs::path& path) {
     // Disconnected tabs still have useful history. Pin it before eviction.
     s.setAutoRecord(path.parent_path());
     const auto file = s.recordingPath();
+    check(file.extension() == ".ddr", "Auto recording did not choose the binary event format");
     s.market.trimHistory(0);
     waitFor(s, [&] { return !s.saving; });
     check(!s.saveFailed && !s.recording && !s.connected, "Could not save the cached book after disconnect");
@@ -138,7 +151,6 @@ void checkAutoBackfill(const fs::path& path) {
           "Automatic cache export lost event order or depth");
     saved = bm::Replay{};
     fs::remove(file);
-    fs::remove(fs::path(file).replace_extension(".events"));
 }
 
 void checkOpening(const Session& s) {
@@ -153,6 +165,37 @@ void checkOpening(const Session& s) {
           "Future executions in opening profile");
 }
 
+void checkDepthHistory(const bm::Market& market) {
+    // The full recording is available, but a hover must only see events up to its timestamp.
+    const auto before = bm::depthHistory(market, 0, 9999999, 10000);
+    check(before.current == 20 && before.changes.empty(), "Depth changed before the 10 ms update");
+    const auto at = bm::depthHistory(market, 0, 10000000, 10000);
+    check(at.current == 0 && at.changes.size() == 1 &&
+          at.changes[0].before == 20 && at.changes[0].after == 0 &&
+          at.changes[0].frame == 0 && at.changes[0].offsetNs == 10000000,
+          "Missing 10 ms depth update or double-counted simultaneous tickers");
+    const auto offer = bm::depthHistory(market, 0, 10000000, 10050);
+    check(offer.current == 7 && offer.changes.size() == 1 && offer.changes[0].before == 0 &&
+          offer.changes[0].after == 7, "A ticker incorrectly reduced the displayed offer");
+    const auto distant = bm::depthHistory(market, 0, 64999999, 10440);
+    check(distant.current == 13 && distant.changes.size() == 1 && distant.changes[0].before == 100,
+          "History lost a sparse ask or included its later disappearance");
+    const auto silent = bm::depthHistory(market, 1, 50000000, 10000);
+    check(silent.current == 40 && silent.changes.size() == 2 &&
+          silent.changes[0].frame == 0 && silent.changes[0].offsetNs == 65000000 &&
+          silent.changes[0].before == 0 && silent.changes[0].after == 40 &&
+          silent.changes[1].offsetNs == 10000000, "Silent frame broke depth history");
+    const auto prior = bm::depthHistory(market, 2, 32999999, 10000);
+    check(prior.current == 40 && prior.changes.size() == 2, "Depth changed before 233 ms");
+    const auto updated = bm::depthHistory(market, 2, 33000000, 10000);
+    check(updated.current == 25 && updated.changes.size() == 3 &&
+          updated.changes[0].frame == 2 && updated.changes[0].offsetNs == 33000000 &&
+          updated.changes[0].before == 40 && updated.changes[0].after == 25 &&
+          updated.changes[1].frame == 0 && updated.changes[1].offsetNs == 65000000 &&
+          updated.changes[2].frame == 0 && updated.changes[2].offsetNs == 10000000,
+          "Depth history did not include the 233 ms update in newest-first order");
+}
+
 void singleSteps(const fs::path& path) {
     Session s;
     open(s,path);
@@ -165,6 +208,9 @@ void singleSteps(const fs::path& path) {
           book.depth(10440) == 13 && book.depth(10600) == 100 && book.changes.size() == 6,
           "Partial snapshot or invalid dense/sparse transition");
     check(s.market.session_volume(10050,true) == 0, "Same-time trade published before ticker push");
+    const auto partial = bm::depthHistory(s.market, 0, book.throughNs - 1, 10000);
+    check(partial.current == 0 && partial.changes.size() == 1 && partial.changes[0].before == 20 &&
+          partial.changes[0].after == 0, "Partial replay exposed a later depth update");
     step(s,0,2);
     check(current(s).events.back().sequence == 2 && current(s).events.back().sourceMs == 1767623400001LL &&
           current(s).trades.size() == 1 && current(s).depth(10050) == 7 &&
@@ -187,6 +233,31 @@ void singleSteps(const fs::path& path) {
     check(s.market.session_volume(10200,true) == 5 && s.market.session_volume(10050,true) == 7 &&
           s.market.volume(10050,true) == 7 && s.market.session_neutral_volume(10001) == 5,
           "Repeated partial updates double-counted a print");
+    checkDepthHistory(s.market);
+    back(s,2,2);
+    check(s.market.session_volume(10200,true) == 0 && current(s).depth(10000) == 25,
+          "Rewinding left a future execution in the volume profile");
+    back(s,2,1);
+    check(current(s).depth(10000) == 40 && s.market.session_volume(10000,false) == 15,
+          "Rewinding failed to restore the opening depth");
+    back(s,0,4);
+    check(s.market.session_volume(10000,false) == 0 && s.market.session_neutral_volume(10001) == 5,
+          "Rewinding across a silent interval corrupted session totals");
+    step(s,2,1);
+    back(s,0,4);
+    back(s,0,3);
+    back(s,0,2);
+    check(current(s).events.back().sequence == 2 && s.market.session_neutral_volume(10001) == 0 &&
+          s.market.session_volume(10050,true) == 7, "Rewind merged simultaneous executions");
+    back(s,0,1);
+    check(current(s).ask == 10050 && s.market.session_volume(10050,true) == 0,
+          "Reverse step removed a simultaneous book update");
+    back(s,0,0);
+    checkOpening(s);
+    back(s,0,0);
+    step(s,0,1);
+    step(s,0,2);
+    check(s.market.session_volume(10050,true) == 7, "Direction switch duplicated the first execution");
 }
 
 void clockPlayback(const fs::path& path) {
@@ -236,16 +307,91 @@ void stepFromView(const fs::path& path) {
     waitFor(s,[&]{ return !s.loading; });
     check(s.follow && !s.paused && current(s).throughNs == 55000000 &&
           current(s).events.size()==3 && current(s).ask==10050, "Did not resume at visible edge");
+    s.seekTo(2);
+    waitFor(s,[&]{ return !s.loading; });
+    s.focusEvent(.30);
+    back(s,0,2);
+    check(current(s).events.back().sequence == 2 && s.market.session_neutral_volume(10001)==0,
+          "Reverse stepping ignored the visible edge or combined equal timestamps");
 }
 
-// Optional: pass the SOXL opening CSV with its .events and .prints.csv siblings.
-void nasdaq(const fs::path& path) {
+void reverseAcrossWindow(const fs::path& path) {
+    // The previous event lies beyond the replay chart's in-memory history.
+    // Loading an earlier window must retire the old forward prefetch queue.
+    constexpr int last = bm::Market::capacity + 4;
+    bm::Recorder out;
+    out.startNew(path, "US.GAP");
+    Column c;
+    c.eventSource = EventSource::Futu;
+    c.openBid = c.bid = 10000;
+    c.openAsk = c.ask = 10001;
+    c.bids[0] = c.asks[0] = 20;
+    for (int i = 0; i <= last; ++i) {
+        c.timestamp_ms = 1767605400000LL + 100LL * i;
+        if (i == 1 || i == last) {
+            c.events = {{0, static_cast<std::uint64_t>(i), c.bid, c.ask, 0, 0, 'T'}};
+            c.trades = {{10001, 10, true}};
+        }
+        out.write(c);
+        c.events.clear();
+        c.trades.clear();
+    }
+    out.stop();
+    Session s;
+    s.openReplay(path, true);
+    waitFor(s,[&] { return !s.loading; });
+    check(s.market.first() > 1 && s.market.session_volume(10001,true) == 20, "Expected an evicted event");
+    back(s,1,1);
+    check(s.market.session_volume(10001,true) == 10, "Prior window retained a future execution");
+    back(s,0,0);
+    check(s.market.session_volume(10001,true) == 0, "Could not rewind to a silent opening");
+    step(s,1,1);
+    check(current(s).events.front().sequence == 1 && s.market.session_volume(10001,true) == 10,
+          "Forward prefetch skipped an execution at the interval boundary");
+}
+
+// A dense synthetic push burst after several compression blocks. The book
+// removal follows a ticker at the same instant, in a separate atomic update.
+void denseBurst(const fs::path& path) {
+    bm::Recorder out;
+    out.startNew(path, "US.BURST");
+    Column frame;
+    frame.eventSource = EventSource::Futu;
+    frame.openBid = frame.bid = 21967;
+    frame.openAsk = frame.ask = 22015;
+    frame.bids[0] = frame.asks[0] = 20;
+    frame.timestamp_ms = 1767605400000LL;
+    for (int i = 0; i < 658; ++i) {
+        out.write(frame);
+        frame.timestamp_ms += bm::Market::interval_ms;
+    }
+    frame.trades = {{21987,100,false,true}, {21987,100,false,true}, {21968,9,true}};
+    frame.events = {{1000000,1,21967,22015,0,0,'T'},
+                    {2000000,2,21967,22015,1,0,'T'},
+                    {6497784,0,21967,21968,-1,1,'L'},
+                    {6518757,3,21967,21968,2,1,'T'},
+                    {6518757,0,21967,22015,-1,2,'L'}};
+    frame.changes = {{21968,0,9,false},{21968,9,0,false}};
+    for (int n = 0; n < 48; ++n) {
+        frame.changes.push_back({22015,20+n,21+n,false});
+        frame.events.push_back({6600000+n*1000,0,21967,22015,-1,3+n,'L'});
+    }
+    frame.changes.push_back({22015,68,0,false});
+    frame.ask = 22023;
+    for (int n = 0; n < 4; ++n) {
+        frame.changes.push_back({22023+n,0,20+n,false});
+        frame.asks[n] = static_cast<float>(20+n);
+    }
+    frame.events.push_back({7000000,0,21967,22023,-1,55,'L'});
+    out.write(frame);
+    out.stop();
+
     Session s;
     open(s,path);
-    check(s.symbol == L"SOXL" && s.total > 658, "Expected SOXL opening replay");
+    check(s.symbol == L"BURST" && s.total == 659, "Expected synthetic DDR burst");
     s.seekTo(657,false);
     waitFor(s,[&]{ return !s.loading; });
-    check(s.paused && s.market.last() == 657 && current(s).eventSource == EventSource::Nasdaq,
+    check(s.paused && s.market.last() == 657 && current(s).eventSource == EventSource::Futu,
           "Did not seek to the frame before 09:31:05.800");
     const auto priorBuy = s.market.session_volume(21968,true);
     const auto priorNeutral = s.market.session_neutral_volume(21987);
@@ -254,45 +400,47 @@ void nasdaq(const fs::path& path) {
         step(s,658,n);
         const auto& c = current(s);
         const auto& e = c.events.back();
-        check(c.prints.size() == c.trades.size(), "Per-print ledger misaligned after seek");
-        const int neutral = (e.sequence >= 61578247) + (e.sequence >= 61578251);
+        const int neutral = n == 1 ? 1 : 2;
         check(s.market.session_neutral_volume(21987) == priorNeutral + 100 * neutral,
-              "Early or missing non-displayed print");
-        if (e.sequence == 61580063) {
-            check(e.kind == 'A' && e.offsetNs == 6497784 && c.ask == 21968 &&
+              "Early or missing neutral print");
+        if (n == 3) {
+            check(e.kind == 'L' && e.offsetNs == 6497784 && c.ask == 21968 &&
                   c.depth(21968) == 9 && c.trades.size() == 2, "Expected 9-share offer");
             added = true;
-        } else if (e.sequence == 61580068) {
-            check(added && e.kind == 'E' && e.offsetNs == 6518757 && e.tradeIndex == 2 &&
+        } else if (n == 4) {
+            check(added && e.kind == 'T' && e.offsetNs == 6518757 && e.tradeIndex == 2 &&
                   c.askAt(n-1) == 21968 && c.depthAt(21968,n-1) == 9 &&
-                  c.ask == 22015 && c.depth(21968) == 0 && c.trades.size() == 3 &&
-                  c.trades[2].price == 21968 && c.trades[2].size == 9 && c.trades[2].buy &&
-                  c.prints[2].sequence == e.sequence && c.prints[2].match == 1699338,
-                  "SOXL 09:31:05.806518757 execution does not match order book");
+                  c.ask == 21968 && c.depth(21968) == 9 && c.trades.size() == 3 &&
+                  c.trades[2].price == 21968 && c.trades[2].size == 9 && c.trades[2].buy,
+                  "Ticker moved the book before the subsequent update");
             filled = true;
+        } else if (n == 5) {
+            check(e.kind == 'L' && e.offsetNs == 6518757 && c.ask == 22015 && c.depth(21968) == 0,
+                  "Missing same-time offer removal");
         }
         check(s.market.session_volume(21968,true) == priorBuy + (filled ? 9 : 0),
-              "Future or duplicate SOXL execution in cumulative volume");
+              "Future or duplicate execution in cumulative volume");
     }
-    check(filled && current(s).ask == 22023 && current(s).changes.size() == 55, "SOXL frame end mismatch");
+    check(filled && current(s).ask == 22023 && current(s).changes.size() == 55, "Burst frame end mismatch");
     s.seekTo(658,false);
     waitFor(s,[&]{ return !s.loading; });
     check(current(s).events.size() == 54 && current(s).ask == 22023 &&
           s.market.session_volume(21968,true) == priorBuy + 9 &&
           s.market.session_neutral_volume(21987) == priorNeutral + 200, "Seek and stepping disagree");
-    std::cout << "SOXL frame 658: 54 events, 55 changes, 3 trades verified.\n";
+    std::cout << "DDR frame 658: 54 events, 55 changes, 3 trades verified.\n";
 }
 } // namespace
 
-int main(int argc, char** argv) {
+int main() {
     try {
         Fixture fixture;
-        makeRecording(fixture.csv);
-        checkAutoBackfill(fixture.csv);
-        singleSteps(fixture.csv);
-        clockPlayback(fixture.csv);
-        stepFromView(fixture.csv);
-        if (argc > 1) nasdaq(argv[1]);
+        makeRecording(fixture.recording);
+        checkAutoBackfill(fixture.recording);
+        singleSteps(fixture.recording);
+        clockPlayback(fixture.recording);
+        stepFromView(fixture.recording);
+        reverseAcrossWindow(fixture.dir / "gap.ddr");
+        denseBurst(fixture.dir / "burst.ddr");
         std::cout << "Intraframe replay passed.\n";
         return 0;
     } catch (const std::exception& ex) {
