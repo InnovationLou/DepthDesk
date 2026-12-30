@@ -1,0 +1,25 @@
+/build/
+/out/
+/.cache/
+/.vs/
+/CMakeUserPresets.json
+*.user
+__pycache__/
+
+# Local datasets, recordings and internal test notes
+/data/
+/docs/需求与验收.md
+*.events
+*.csv
+!/tests/fixtures/*.csv
+*.log
+subscriptions.txt
+folders.txt
+
+# Local credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
